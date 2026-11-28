@@ -42,6 +42,15 @@ const REACTION_TOAST_MS = 2500;
 /** Метка времени для имени файла: 2026-10-27 22-45-10 */
 const fileStamp = () => new Date().toLocaleString('sv-SE').replace(/:/g, '-');
 
+/** Русское склонение по числу: 1 сообщение, 2 сообщения, 5 сообщений */
+function pluralRu(n: number, one: string, few: string, many: string): string {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return few;
+  return many;
+}
+
 /** Картинку — в буфер обмена (PNG: другие форматы буфер обмена Windows через браузер не принимает) */
 async function copyImage(img: HTMLImageElement): Promise<void> {
   try {
@@ -60,7 +69,8 @@ export class ChatPanel {
   private readonly chat: Chat;
   private readonly peerName: () => string;
   private readonly canSend: () => boolean;
-  private unread = 0;
+  /** Непрочитанные входящие: по id, чтобы удаление уже прочитанного не уменьшало счётчик */
+  private readonly unread = new Set<number>();
   /** Открытые спойлеры: «id сообщения:номер» и «f<id передачи>» — переживают перерисовку */
   private readonly revealed = new Set<string>();
   /** Следующее отправленное — под спойлер (кнопка в поле ввода) */
@@ -85,6 +95,10 @@ export class ChatPanel {
   /** Новые чипы «id:ключ»: анимируются один раз, при следующей отрисовке */
   private readonly freshReactions = new Set<string>();
   private lastReactionToast = -Infinity;
+  /** Режим выбора своих сообщений для массового удаления */
+  private selecting = false;
+  /** Отмеченные сообщения: id — ключ, чтобы порядок не важен */
+  private readonly selected = new Set<number>();
 
   constructor(
     chat: Chat,
@@ -115,17 +129,24 @@ export class ChatPanel {
 
     chat.on('change', ({ item }) => this.onChange(item));
     chat.on('reaction', ({ item, key, who, on, silent }) => this.onReaction(item, key, who, on, silent));
+    chat.on('remove', ({ item }) => this.onRemoved(item));
     this.reactions.on('change', ({ key }) => key !== null && this.refreshReaction(key));
     document.addEventListener('pointerdown', (e) => {
       const target = e.target as Element;
       if (!this.pickerRoot.hidden && !target.closest('#chatReactionPicker') && !target.closest('.reaction-add')) this.closePicker();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') this.closePicker(true);
+      if (e.key !== 'Escape') return;
+      if (!this.pickerRoot.hidden) this.closePicker(true);
+      else if (this.selecting) this.setSelecting(false);
     });
     $('#chatList').addEventListener('scroll', () => this.closePicker(), { passive: true });
     $('#btnChat').addEventListener('click', () => this.toggle());
     $('#chatClose').addEventListener('click', () => this.toggle(false));
+    $('#chatSelect').addEventListener('click', () => this.setSelecting(!this.selecting));
+    $('#chatSelectCancel').addEventListener('click', () => this.setSelecting(false));
+    $('#chatSelectAll').addEventListener('click', () => this.selectAll());
+    $('#chatSelectDelete').addEventListener('click', () => this.confirmDeleteSelected());
     $('#chatForm').addEventListener('submit', (e) => {
       e.preventDefault();
       this.sendInput();
@@ -185,11 +206,11 @@ export class ChatPanel {
     this.panel.hidden = !show;
     $('#stage').classList.toggle('chat-open', show);
     if (show) {
-      this.unread = 0;
+      this.unread.clear();
       this.renderBadge();
       $('#chatInput').focus();
       this.scrollDown();
-    }
+    } else if (this.selecting) this.setSelecting(false); // закрыли чат — выбор сбрасывается
   }
 
   /** Длинный текст (лог, код) уходит файлом .txt — в ленте он нечитаем, а сообщение ограничено 20 000 символов */
@@ -316,10 +337,76 @@ export class ChatPanel {
     else if (act === 'reveal') this.chat.reveal(id);
     else if (act === 'react') this.togglePicker(button, id, byKeyboard);
     else if (act === 'toggle-reaction') this.toggleReaction(id, button.dataset.key ?? '');
+    else if (act === 'delete') this.confirmDelete(id);
+    else if (act === 'select') this.onSelectClick(id);
   }
 
   private toggleReaction(id: number, key: string): void {
     if (!this.chat.toggleReaction(id, key)) toast('На одно сообщение — не больше 8 реакций', 'warn', 2500);
+  }
+
+  /** Включить/выключить режим выбора: свои сообщения получают чекбоксы, header — панель действий */
+  private setSelecting(on: boolean): void {
+    this.selecting = on;
+    if (!on) this.selected.clear();
+    const button = $('#chatSelect');
+    button.setAttribute('aria-pressed', String(on));
+    button.classList.toggle('active', on);
+    button.title = on ? 'Выйти из выбора' : 'Выбрать свои сообщения для удаления';
+    $('#chatSelectBar').hidden = !on;
+    $('#chatList').classList.toggle('selecting', on);
+    this.renderSelectable();
+  }
+
+  /** Отметить всё, что можно удалить */
+  private selectAll(): void {
+    for (const item of this.chat.items) if (item.kind === 'msg' && item.mine) this.selected.add(item.id);
+    this.renderSelectable();
+  }
+
+  private onSelectClick(id: number): void {
+    const item = this.chat.items.find((i) => i.kind === 'msg' && i.mine && i.id === id);
+    if (!item) return;
+    if (this.selected.has(id)) this.selected.delete(id);
+    else this.selected.add(id);
+    this.renderSelectBar();
+    this.renderItem(item, true);
+  }
+
+  /**
+   * Чекбоксы есть только у своих текстовых — перерисовываются они одни: пересоздание картинок
+   * в остальных пузырях сбивало бы прокрутку, пока те грузятся
+   */
+  private renderSelectable(): void {
+    this.renderSelectBar();
+    for (const it of this.chat.items) if (it.kind === 'msg' && it.mine) this.renderItem(it, true);
+  }
+
+  /** Панель действий: сколько отмечено и чем управлять */
+  private renderSelectBar(): void {
+    $('#chatSelectCount').textContent = String(this.selected.size);
+    $<HTMLButtonElement>('#chatSelectDelete').disabled = this.selected.size === 0;
+  }
+
+  /** Одиночное удаление: у собеседника его не вернуть, поэтому — после подтверждения */
+  private confirmDelete(id: number): void {
+    toast('Удалить сообщение у себя и у собеседника?', 'warn', 0, {
+      label: 'Удалить',
+      onClick: () => this.chat.deleteMessage(id),
+    });
+  }
+
+  /** Удаление отмеченных — после подтверждения, как и одиночное */
+  private confirmDeleteSelected(): void {
+    const ids = [...this.selected];
+    if (!ids.length) return;
+    toast(`Удалить ${ids.length} ${pluralRu(ids.length, 'сообщение', 'сообщения', 'сообщений')} у себя и у собеседника?`, 'warn', 0, {
+      label: 'Удалить',
+      onClick: () => {
+        this.chat.deleteMessages(ids);
+        this.setSelecting(false);
+      },
+    });
   }
 
   private togglePicker(anchor: HTMLElement, id: number, byKeyboard: boolean): void {
@@ -379,7 +466,7 @@ export class ChatPanel {
   private onChange(item: ChatItem | null): void {
     this.renderStatus();
     if (!item) {
-      for (const it of this.chat.items) this.renderItem(it);
+      this.renderAll();
       return;
     }
     const isNew = !this.nodes.has(item.id);
@@ -387,10 +474,32 @@ export class ChatPanel {
     if (isNew && !item.mine) this.notify(item);
   }
 
+  /** Перерисовать всю ленту: изменилось общее состояние (связь, сброс) */
+  private renderAll(): void {
+    this.renderSelectBar();
+    const list = $('#chatList');
+    const keep = list.scrollHeight - list.scrollTop; // расстояние до низа не должно измениться
+    for (const it of this.chat.items) this.renderItem(it);
+    list.scrollTop = list.scrollHeight - keep;
+  }
+
+  /** Сообщение удалено у обоих: строка уходит из ленты, непрочитанное больше не считается */
+  private onRemoved(item: MessageItem): void {
+    const node = this.nodes.get(item.id);
+    if (this.pickerFor === item.id) this.closePicker();
+    this.sealedAuthors.delete(item.id);
+    this.selected.delete(item.id); // выбранное могли удалить собеседнику, пока мы отмечали
+    this.renderSelectBar();
+    if (!node) return;
+    this.nodes.delete(item.id);
+    node.closest('.chat-row')?.remove();
+    if (this.unread.delete(item.id)) this.renderBadge();
+  }
+
   /** Входящее при закрытой панели: счётчик и уведомление */
   private notify(item: ChatItem): void {
     if (this.open) return;
-    this.unread++;
+    this.unread.add(item.id);
     this.renderBadge();
     const who = this.peerName();
     if (item.kind === 'msg') toast(`${who}: ${hideSpoilers(item.text).slice(0, 140)}`, 'info', 6000, { label: 'Ответить', onClick: () => this.toggle(true) });
@@ -400,8 +509,8 @@ export class ChatPanel {
 
   private renderBadge(): void {
     const badge = $('#chatBadge');
-    badge.hidden = this.unread === 0;
-    badge.textContent = this.unread > 99 ? '99+' : String(this.unread);
+    badge.hidden = this.unread.size === 0;
+    badge.textContent = this.unread.size > 99 ? '99+' : String(this.unread.size);
   }
 
   private renderStatus(): void {
@@ -413,7 +522,7 @@ export class ChatPanel {
     $<HTMLButtonElement>('#btnChat').disabled = !available && this.chat.items.length === 0;
   }
 
-  /** @param reactionOnly изменились только реакции: своё сообщение не должно прокручивать ленту вниз */
+  /** @param reactionOnly изменились только реакции или отметка выбора: своё сообщение не должно прокручивать ленту вниз */
   private renderItem(item: ChatItem, reactionOnly = false): void {
     const list = $('#chatList');
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
@@ -436,7 +545,9 @@ export class ChatPanel {
     const meta = document.createElement('div');
     meta.className = 'meta';
     meta.textContent = `${item.mine ? 'Вы' : (this.sealedAuthors.get(item.id) ?? this.peerName())} · ${time(item.ts)}${item.pending ? ' · ждёт связи' : ''}`;
-    node.replaceChildren(meta, ...(item.kind === 'msg' ? this.messageBody(item) : this.fileBody(item)), ...this.reactionRow(item), this.reactionAddButton(item));
+    const kids: (HTMLElement | Node)[] = [meta, ...(item.kind === 'msg' ? this.messageBody(item) : this.fileBody(item)), ...this.reactionRow(item), this.reactionAddButton(item), ...this.deleteButton(item)];
+    if (this.selecting && item.kind === 'msg' && item.mine) kids.unshift(this.selectCheck(item));
+    node.replaceChildren(...kids);
     if (focusAct) {
       const buttons = [...node.querySelectorAll<HTMLElement>('button[data-act]')];
       (buttons.find((b) => b.dataset.act === focusAct && b.dataset.key === focusKey) ?? node.querySelector<HTMLElement>('.reaction-add'))?.focus({ preventScroll: true });
@@ -452,6 +563,30 @@ export class ChatPanel {
     button.title = 'Поставить реакцию';
     button.innerHTML = iconSvg('smile');
     Object.assign(button.dataset, { act: 'react', id: String(item.id) });
+    return button;
+  }
+
+  /** Удаление своего сообщения — у себя и у собеседника; кнопка появляется при наведении */
+  private deleteButton(item: ChatItem): HTMLElement[] {
+    if (item.kind !== 'msg' || !item.mine) return [];
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-delete';
+    button.title = 'Удалить у себя и у собеседника';
+    button.innerHTML = iconSvg('trash');
+    Object.assign(button.dataset, { act: 'delete', id: String(item.id) });
+    return [button];
+  }
+
+  /** Чекбокс выбора своего сообщения при массовом удалении */
+  private selectCheck(item: MessageItem): HTMLElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `msg-select${this.selected.has(item.id) ? ' checked' : ''}`;
+    button.title = this.selected.has(item.id) ? 'Снять отметку' : 'Отметить для удаления';
+    button.setAttribute('aria-pressed', String(this.selected.has(item.id)));
+    Object.assign(button.dataset, { act: 'select', id: String(item.id) });
+    button.innerHTML = iconSvg('check');
     return button;
   }
 

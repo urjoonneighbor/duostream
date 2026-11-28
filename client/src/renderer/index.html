@@ -88,8 +88,16 @@
         <header>
           <h3>Чат</h3>
           <span class="hint" id="chatStatus"></span>
+          <button type="button" class="icon-btn ghost" id="chatSelect" title="Выбрать свои сообщения для удаления" aria-pressed="false" data-icon="select"></button>
           <button type="button" class="icon-btn ghost" id="chatClose" title="Закрыть" data-icon="close"></button>
         </header>
+        <div class="chat-select" id="chatSelectBar" hidden>
+          <button type="button" id="chatSelectAll">Всё</button>
+          <span class="hint">Выбрано: <b id="chatSelectCount">0</b></span>
+          <span class="hint spacer"></span>
+          <button type="button" id="chatSelectDelete" class="danger" disabled>Удалить</button>
+          <button type="button" id="chatSelectCancel" class="ghost">Отмена</button>
+        </div>
         <div class="chat-list" id="chatList"></div>
         <form class="chat-form" id="chatForm">
           <button type="button" class="icon-btn" id="chatSpoiler" title="Спойлер: следующее сообщение или картинка будут скрыты, пока их не откроют щелчком. Часть текста — ||вот так||" aria-pressed="false" data-icon="eyeOff"></button>

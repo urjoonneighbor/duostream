@@ -98,6 +98,8 @@ export type ChatItem = MessageItem | Transfer;
 type Control =
   | { t: 'msg'; id: number; text: string; ts: number }
   | { t: 'msg-preview'; id: number; preview: unknown }
+  | { t: 'msg-delete'; id: number }
+  | { t: 'msg-delete-many'; ids: number[] }
   | { t: 'reaction'; id: number; key: string; on: boolean }
   | { t: 'file-offer'; id: number; name: string; size: number; spoiler?: boolean }
   | { t: 'file-accept'; id: number; offset: number }
@@ -147,10 +149,13 @@ const STREAM_REACTIONS_PER_SECOND = 5;
 const PEER_REACTIONS = 40; // реакций на сообщения за PEER_REACTIONS_MS; что не вошло при сбросе очереди, догонит reaction-state
 const PEER_REACTIONS_MS = 5000;
 const PEER_REACTION_STATES = 6; // сводок за PEER_REACTIONS_MS: честный собеседник шлёт одну на каждое открытие каналов
+const DELETE_BATCH = 500; // id в одном msg-delete-many: больше получатель отбрасывает
 const REACTION_STATE_ITEMS = 200; // сообщений в сводке: она не больше 256 КБ — предела сообщения канала
 
 export interface ChatEvents {
   change: { item: ChatItem | null };
+  /** Сообщение удалено — своим действием или собеседником */
+  remove: { item: MessageItem };
   /**
    * Реакцию на сообщение поставили или сняли.
    * silent — состояние догнали при новом открытии каналов: без звука, анимации и уведомления
@@ -295,6 +300,46 @@ export class Chat extends Emitter<ChatEvents> {
   }
 
   /**
+   * Удалить сообщение у себя и у собеседника. Ещё не ушедшие сообщение, карточку ссылки
+   * и реакции этого id из очереди убираем; если удаление не ушло — оно встанет туда же
+   * и придёт собеседнику после подключения, раньше любых догоняющих карточек
+   */
+  deleteMessage(id: number): void {
+    this.deleteMessages([id]);
+  }
+
+  /**
+   * Удалить несколько своих сообщений. Собеседнику уходит одно msg-delete или пачки msg-delete-many
+   * (не больше DELETE_BATCH id — больше получатель не примет); у себя каждое — своим событием remove
+   */
+  deleteMessages(ids: number[]): void {
+    const wanted = new Set(ids);
+    const items = this.items.filter((i): i is MessageItem => i.kind === 'msg' && i.mine && wanted.has(i.id));
+    if (!items.length) return;
+    const doomed = new Set(items.map((it) => it.id));
+    // Сообщение, которое ещё лежит в очереди, собеседник не получал: удалять у него нечего
+    const unsent = new Set(this.outbox.filter((msg) => msg.t === 'msg' && doomed.has(msg.id)).map((msg) => (msg as { id: number }).id));
+    // Сообщение, карточку и реакции этих id собеседник ещё не получил — из очереди их убираем
+    this.outbox = this.outbox.filter((msg) => !((msg.t === 'msg' || msg.t === 'msg-preview' || msg.t === 'reaction') && doomed.has(msg.id)));
+    this.removeItems(items);
+    const sent = [...doomed].filter((id) => !unsent.has(id));
+    const controls: Control[] = [];
+    if (sent.length === 1) controls.push({ t: 'msg-delete', id: sent[0] });
+    else for (let i = 0; i < sent.length; i += DELETE_BATCH) controls.push({ t: 'msg-delete-many', ids: sent.slice(i, i + DELETE_BATCH) });
+    for (const msg of controls) if (!this.sendControl(msg)) this.outbox.push(msg);
+  }
+
+  /** Убрать сообщения из ленты: и свои, и удалённые собеседником */
+  private removeItems(items: MessageItem[]): void {
+    const doomed = new Set(items);
+    for (let i = this.items.length - 1; i >= 0; i--) if (doomed.has(this.items[i] as MessageItem)) this.items.splice(i, 1);
+    for (const item of items) {
+      this.reactedItems.delete(item.id);
+      this.emit('remove', { item });
+    }
+  }
+
+  /**
    * Карточка первой ссылки: страницу скачивает наше приложение (src/main/link-preview.ts), собеседнику
    * уходит готовая карточка — у него ничего не загружается
    */
@@ -302,7 +347,7 @@ export class Chat extends Emitter<ChatEvents> {
     const url = hideSpoilers(item.text).match(URL_PATTERN)?.[0]; // ссылка под спойлером карточкой не раскрывается
     if (!url) return;
     const preview = sanitizePreview(await window.duo.linkPreview(url).catch(() => null));
-    if (!preview) return;
+    if (!preview || !this.items.includes(item)) return; // сообщение могли удалить, пока страница качалась
     item.preview = preview;
     this.changed(item);
     const msg: Control = { t: 'msg-preview', id: item.id, preview };
@@ -328,7 +373,7 @@ export class Chat extends Emitter<ChatEvents> {
       return;
     }
     const msg = parsed as Control;
-    const t = this.transfers.get(msg.id);
+    const t = 'id' in msg ? this.transfers.get(msg.id) : undefined;
     switch (msg.t) {
       case 'msg': {
         const item: MessageItem = { kind: 'msg', id: msg.id, mine: false, text: String(msg.text ?? '').slice(0, 20_000), ts: Number(msg.ts) || Date.now() };
@@ -343,6 +388,20 @@ export class Chat extends Emitter<ChatEvents> {
           item.preview = preview;
           this.changed(item);
         }
+        break;
+      }
+      case 'msg-delete': {
+        // Собеседник удалил своё сообщение; чужой id не может удалить наше
+        const item = this.items.find((i): i is MessageItem => i.kind === 'msg' && !i.mine && i.id === msg.id);
+        if (item) this.removeItems([item]);
+        break;
+      }
+      case 'msg-delete-many': {
+        // То же массовое удаление у собеседника: чужие id наших сообщений не трогаем, пачка — не больше DELETE_BATCH
+        if (!Array.isArray(msg.ids) || msg.ids.length > DELETE_BATCH) break;
+        const ids = new Set(msg.ids.filter((v): v is number => typeof v === 'number'));
+        const items = this.items.filter((i): i is MessageItem => i.kind === 'msg' && !i.mine && ids.has(i.id));
+        if (items.length) this.removeItems(items);
         break;
       }
       case 'reaction':

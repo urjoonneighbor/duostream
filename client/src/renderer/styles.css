@@ -444,6 +444,25 @@ textarea {
 .chat header .hint {
   flex: 1;
 }
+/* Панель массового удаления: появляется под заголовком при включённом выборе */
+.chat-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.chat-select .spacer {
+  flex: 1;
+}
+.chat-select button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+#chatSelect.active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
 .chat-list {
   flex: 1;
   overflow-y: auto;
@@ -1344,6 +1363,54 @@ button.avatar-btn:hover:not(:disabled) {
 .chat-item:hover .reaction-add,
 .reaction-add:focus-visible {
   opacity: 1;
+}
+/* Удаление своего сообщения — у левого края пузыря, как и кнопка реакции, при наведении */
+.msg-delete {
+  position: absolute;
+  top: 18px;
+  left: -8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.msg-delete .icon {
+  width: 15px;
+  height: 15px;
+}
+.chat-item:hover .msg-delete,
+.msg-delete:focus-visible {
+  opacity: 1;
+}
+/* Чекбокс массового удаления: рисуется только в режиме выбора; одиночные кнопки на его месте скрыты */
+.chat-list.selecting .msg-delete,
+.chat-list.selecting .reaction-add {
+  display: none;
+}
+.msg-select {
+  position: absolute;
+  top: 18px;
+  left: -8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+}
+.msg-select .icon {
+  width: 15px;
+  height: 15px;
+}
+.msg-select:not(.checked) .icon {
+  opacity: 0.35;
+}
+.msg-select.checked {
+  background: #6a2a31;
+  border-color: #d5484f;
+  color: #fff;
 }
 .reaction-row {
   display: flex;
