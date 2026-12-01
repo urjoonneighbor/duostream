@@ -232,13 +232,25 @@ export interface DuoApi {
     /** Окно оверлея: состояние от главного окна */
     onState(cb: (state: OverlayState) => void): void;
   };
+  tray: {
+    /**
+     * Непрочитанные в чате: число — в подсказке значка в трее; icon — значок трея с числом (PNG 32×32),
+     * overlay — кружок с числом поверх кнопки окна в панели задач (PNG 16×16). При 0 — обычный значок
+     */
+    setUnread(count: number, icon: ArrayBuffer | null, overlay: ArrayBuffer | null): void;
+  };
   /** Чат: приём файлов кусками на диск («Загрузки\DuoStream») и отправка кусками с диска */
   files: {
     create(name: string): Promise<{ id: number; path: string }>;
     write(id: number, offset: number, data: ArrayBuffer): Promise<void>;
     close(id: number): Promise<void>;
     abort(id: number): Promise<void>;
-    reveal(file: string): Promise<void>;
+    /** Показать файл из «Загрузки\DuoStream» в Проводнике; false — файла нет (тогда открывается сама папка) */
+    reveal(file: string): Promise<boolean>;
+    /** Есть ли у файла путь на диске: у выбранного или перетащенного — да, у вставленного из буфера обмена — нет */
+    hasPath(file: File): boolean;
+    /** Показать свой отправленный файл там, откуда его выбрали; false — файла там уже нет или пути нет */
+    revealOwn(file: File): Promise<boolean>;
     /** Открыть выбранный или перетащенный файл для чтения с диска → id; у файла без пути — ошибка */
     openRead(file: File): Promise<number>;
     /** Меньше length — конец файла */

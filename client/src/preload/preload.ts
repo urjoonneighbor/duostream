@@ -65,12 +65,22 @@ const api: DuoApi = {
     update: (state) => ipcRenderer.send('overlay:update', state),
     onState: (cb) => subscribe('overlay:state', cb),
   },
+  tray: {
+    setUnread: (count, icon, overlay) => ipcRenderer.send('tray:unread', count, icon, overlay),
+  },
   files: {
     create: (name) => ipcRenderer.invoke('file:create', name),
     write: (id, offset, data) => ipcRenderer.invoke('file:write', id, offset, data),
     close: (id) => ipcRenderer.invoke('file:close', id),
     abort: (id) => ipcRenderer.invoke('file:abort', id),
     reveal: (file) => ipcRenderer.invoke('file:reveal', file),
+    // Странице — только «есть ли путь»: сам путь с именем пользователя ей не нужен
+    hasPath: (file) => Boolean(webUtils?.getPathForFile(file)),
+    // Путь берётся здесь, из самого File: страница не может подставить произвольный путь
+    revealOwn: (file) => {
+      const filePath = webUtils?.getPathForFile(file);
+      return filePath ? ipcRenderer.invoke('file:reveal-own', filePath) : Promise.resolve(false);
+    },
     openRead: (file) => {
       const filePath = webUtils?.getPathForFile(file);
       if (!filePath) return Promise.reject(new Error('у файла нет пути на диске'));

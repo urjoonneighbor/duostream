@@ -1,5 +1,6 @@
 // Панель чата: сообщения, файлы с прогрессом, отправка (кнопка, Enter, перетаскивание файлов в окно).
 import { $, iconSvg, toast } from './ui.ts';
+import { setTrayUnread } from './tray-badge.ts';
 import { URL_PATTERN, SPOILER_PATTERN, hideSpoilers, type Chat, type ChatItem, type MessageItem, type Transfer, type TransferStatus } from './chat.ts';
 import { avatarThumbSrc, renderAvatarThumb, updateAvatarThumbCrop, type AvatarMedia } from './avatar.ts';
 import type { AvatarWho } from './avatar-sync.ts';
@@ -13,7 +14,8 @@ const STATUS: Record<TransferStatus, (t: Transfer) => string> = {
   sending: () => 'отправка',
   finishing: () => 'отправлено, ждём подтверждения',
   receiving: () => 'приём',
-  done: (t) => (t.mine ? 'доставлен' : 'сохранён'),
+  // Принятая картинка лежит только в памяти — «сохранён» значит, что файл есть в «Загрузках»
+  done: (t) => (t.mine ? 'доставлен' : t.path ? 'сохранён' : 'получен'),
   rejected: (t) => (t.mine ? 'собеседник отказался' : 'отклонён'),
   cancelled: (t) => `не передан: ${t.error ?? 'отменено'}`,
   error: (t) => `ошибка: ${t.error ?? ''}`,
@@ -95,7 +97,9 @@ export class ChatPanel {
   /** Новые чипы «id:ключ»: анимируются один раз, при следующей отрисовке */
   private readonly freshReactions = new Set<string>();
   private lastReactionToast = -Infinity;
-  /** Режим выбора своих сообщений для массового удаления */
+  /** Новое входящее (сообщение, файл, картинка) — для звука уведомления */
+  private readonly onIncoming: (item: ChatItem) => void;
+  /** Режим выбора сообщений и файлов для массового удаления */
   private selecting = false;
   /** Отмеченные сообщения: id — ключ, чтобы порядок не важен */
   private readonly selected = new Set<number>();
@@ -107,14 +111,17 @@ export class ChatPanel {
       canSend,
       avatar,
       openReactionSettings,
+      onIncoming,
     }: {
       peerName: () => string;
       canSend: () => boolean;
       avatar: (who: AvatarWho) => { media: AvatarMedia | null; name: string };
       openReactionSettings: () => void;
+      onIncoming: (item: ChatItem) => void;
     },
   ) {
     this.chat = chat;
+    this.onIncoming = onIncoming;
     this.peerName = peerName;
     this.canSend = canSend;
     this.avatar = avatar;
@@ -130,6 +137,13 @@ export class ChatPanel {
     chat.on('change', ({ item }) => this.onChange(item));
     chat.on('reaction', ({ item, key, who, on, silent }) => this.onReaction(item, key, who, on, silent));
     chat.on('remove', ({ item }) => this.onRemoved(item));
+    chat.on('notice', ({ text, tone }) => toast(text, tone, 5000));
+    // Вернулись в окно с открытым чатом — пришедшее, пока окна не было видно, прочитано
+    window.addEventListener('focus', () => {
+      if (!this.open || !this.unread.size) return;
+      this.unread.clear();
+      this.renderBadge();
+    });
     this.reactions.on('change', ({ key }) => key !== null && this.refreshReaction(key));
     document.addEventListener('pointerdown', (e) => {
       const target = e.target as Element;
@@ -334,7 +348,8 @@ export class ChatPanel {
     if (act === 'accept') void this.chat.accept(id);
     else if (act === 'reject') this.chat.reject(id);
     else if (act === 'cancel') this.chat.cancel(id);
-    else if (act === 'reveal') this.chat.reveal(id);
+    else if (act === 'reveal') void this.chat.reveal(id);
+    else if (act === 'save') void this.chat.save(id);
     else if (act === 'react') this.togglePicker(button, id, byKeyboard);
     else if (act === 'toggle-reaction') this.toggleReaction(id, button.dataset.key ?? '');
     else if (act === 'delete') this.confirmDelete(id);
@@ -345,41 +360,50 @@ export class ChatPanel {
     if (!this.chat.toggleReaction(id, key)) toast('На одно сообщение — не больше 8 реакций', 'warn', 2500);
   }
 
-  /** Включить/выключить режим выбора: свои сообщения получают чекбоксы, header — панель действий */
+  /** Включить/выключить режим выбора: сообщения и файлы получают чекбоксы, header — панель действий */
   private setSelecting(on: boolean): void {
     this.selecting = on;
     if (!on) this.selected.clear();
     const button = $('#chatSelect');
     button.setAttribute('aria-pressed', String(on));
     button.classList.toggle('active', on);
-    button.title = on ? 'Выйти из выбора' : 'Выбрать свои сообщения для удаления';
+    button.title = on ? 'Выйти из выбора' : 'Выбрать сообщения и файлы для удаления';
     $('#chatSelectBar').hidden = !on;
     $('#chatList').classList.toggle('selecting', on);
     this.renderSelectable();
   }
 
-  /** Отметить всё, что можно удалить */
+  /** Отметить всё */
   private selectAll(): void {
-    for (const item of this.chat.items) if (item.kind === 'msg' && item.mine) this.selected.add(item.id);
+    for (const item of this.chat.items) this.selected.add(item.id);
     this.renderSelectable();
   }
 
   private onSelectClick(id: number): void {
-    const item = this.chat.items.find((i) => i.kind === 'msg' && i.mine && i.id === id);
+    const item = this.chat.items.find((i) => i.id === id);
     if (!item) return;
     if (this.selected.has(id)) this.selected.delete(id);
     else this.selected.add(id);
     this.renderSelectBar();
-    this.renderItem(item, true);
+    this.syncSelectCheck(item);
   }
 
-  /**
-   * Чекбоксы есть только у своих текстовых — перерисовываются они одни: пересоздание картинок
-   * в остальных пузырях сбивало бы прокрутку, пока те грузятся
-   */
+  /** Чекбоксы ставятся и снимаются на месте: перерисовка пузырей пересоздавала бы картинки и сбивала прокрутку */
   private renderSelectable(): void {
     this.renderSelectBar();
-    for (const it of this.chat.items) if (it.kind === 'msg' && it.mine) this.renderItem(it, true);
+    for (const it of this.chat.items) this.syncSelectCheck(it);
+  }
+
+  /** Чекбокс выбора в уже нарисованном пузыре: есть в режиме выбора, отражает отметку */
+  private syncSelectCheck(item: ChatItem): void {
+    const node = this.nodes.get(item.id);
+    if (!node) return;
+    const focused = node.querySelector('.msg-select') === document.activeElement;
+    node.querySelector('.msg-select')?.remove();
+    if (!this.selecting) return;
+    const check = this.selectCheck(item);
+    node.prepend(check);
+    if (focused) check.focus({ preventScroll: true });
   }
 
   /** Панель действий: сколько отмечено и чем управлять */
@@ -388,22 +412,38 @@ export class ChatPanel {
     $<HTMLButtonElement>('#chatSelectDelete').disabled = this.selected.size === 0;
   }
 
-  /** Одиночное удаление: у собеседника его не вернуть, поэтому — после подтверждения */
+  /** Одиночное удаление — после подтверждения: своё у собеседника не вернуть, чужое у себя — тоже */
   private confirmDelete(id: number): void {
-    toast('Удалить сообщение у себя и у собеседника?', 'warn', 0, {
+    const item = this.chat.items.find((i) => i.id === id);
+    if (!item) return;
+    // Картинку узнаём по типу, а не по миниатюре: у принимаемой её ещё нет
+    const isImage = item.kind === 'file' && Boolean(item.preview || (!item.mine && item.imageType));
+    const what = item.kind === 'msg' ? 'сообщение' : `${isImage ? 'картинку' : 'файл'} «${item.name}»`;
+    const inFlight = item.kind === 'file' && ['offered', 'sending', 'finishing', 'receiving'].includes(item.status);
+    // Чужое удаляется только у себя, но незавершённая передача обрывается у обоих
+    const where = item.mine ? 'у себя и у собеседника' : inFlight ? 'у себя (передача прервётся и у собеседника)' : 'у себя (у собеседника останется)';
+    toast(`${inFlight ? 'Отменить передачу и удалить' : 'Удалить'} ${what} ${where}?`, 'warn', 0, {
       label: 'Удалить',
-      onClick: () => this.chat.deleteMessage(id),
+      onClick: () => this.chat.deleteItems([id]),
     });
   }
 
   /** Удаление отмеченных — после подтверждения, как и одиночное */
   private confirmDeleteSelected(): void {
-    const ids = [...this.selected];
-    if (!ids.length) return;
-    toast(`Удалить ${ids.length} ${pluralRu(ids.length, 'сообщение', 'сообщения', 'сообщений')} у себя и у собеседника?`, 'warn', 0, {
+    const items = this.chat.items.filter((i) => this.selected.has(i.id));
+    if (!items.length) return;
+    const count = (n: number, one: string, few: string, many: string) => `${n} ${pluralRu(n, one, few, many)}`;
+    const own = items.filter((i) => i.mine).length;
+    const peer = items.length - own;
+    const inFlight = items.filter((i) => i.kind === 'file' && ['offered', 'sending', 'finishing', 'receiving'].includes(i.status)).length;
+    const parts = [];
+    if (own) parts.push(`${count(own, 'своё', 'своих', 'своих')} — у себя и у собеседника`);
+    if (peer) parts.push(`${count(peer, 'чужое', 'чужих', 'чужих')} — только у себя`);
+    const flight = inFlight ? `, ${count(inFlight, 'передача будет отменена', 'передачи будут отменены', 'передач будут отменены')}` : '';
+    toast(`Удалить ${parts.join(', ')}${flight}?`, 'warn', 0, {
       label: 'Удалить',
       onClick: () => {
-        this.chat.deleteMessages(ids);
+        this.chat.deleteItems(items.map((i) => i.id));
         this.setSelecting(false);
       },
     });
@@ -471,7 +511,10 @@ export class ChatPanel {
     }
     const isNew = !this.nodes.has(item.id);
     this.renderItem(item);
-    if (isNew && !item.mine) this.notify(item);
+    if (isNew && !item.mine) {
+      this.notify(item);
+      this.onIncoming(item);
+    }
   }
 
   /** Перерисовать всю ленту: изменилось общее состояние (связь, сброс) */
@@ -483,11 +526,15 @@ export class ChatPanel {
     list.scrollTop = list.scrollHeight - keep;
   }
 
-  /** Сообщение удалено у обоих: строка уходит из ленты, непрочитанное больше не считается */
-  private onRemoved(item: MessageItem): void {
+  /** Сообщение или файл удалены: строка уходит из ленты, непрочитанное больше не считается */
+  private onRemoved(item: ChatItem): void {
     const node = this.nodes.get(item.id);
     if (this.pickerFor === item.id) this.closePicker();
     this.sealedAuthors.delete(item.id);
+    this.revealed.delete(`f${item.id}`);
+    // Удалённую картинку не оставляем открытой во весь размер (миниатюра ещё не освобождена — src совпадает)
+    const viewer = $<HTMLDialogElement>('#imageView');
+    if (item.kind === 'file' && item.preview && viewer.open && $<HTMLImageElement>('#imageViewImg').src === item.preview) viewer.close();
     this.selected.delete(item.id); // выбранное могли удалить собеседнику, пока мы отмечали
     this.renderSelectBar();
     if (!node) return;
@@ -496,11 +543,15 @@ export class ChatPanel {
     if (this.unread.delete(item.id)) this.renderBadge();
   }
 
-  /** Входящее при закрытой панели: счётчик и уведомление */
+  /**
+   * Входящее: непрочитанное, если чат закрыт или окно не в фокусе (свёрнуто, спрятано в трей, поверх игра) —
+   * счётчик и на кнопке чата, и в трее. Всплывающее уведомление — только при закрытом чате
+   */
   private notify(item: ChatItem): void {
-    if (this.open) return;
+    if (this.open && document.hasFocus()) return;
     this.unread.add(item.id);
     this.renderBadge();
+    if (this.open) return;
     const who = this.peerName();
     if (item.kind === 'msg') toast(`${who}: ${hideSpoilers(item.text).slice(0, 140)}`, 'info', 6000, { label: 'Ответить', onClick: () => this.toggle(true) });
     else if (item.auto) toast(`${who} прислал картинку «${item.name}»`, 'info', 6000, { label: 'Открыть чат', onClick: () => this.toggle(true) });
@@ -511,6 +562,7 @@ export class ChatPanel {
     const badge = $('#chatBadge');
     badge.hidden = this.unread.size === 0;
     badge.textContent = this.unread.size > 99 ? '99+' : String(this.unread.size);
+    void setTrayUnread(this.unread.size);
   }
 
   private renderStatus(): void {
@@ -545,8 +597,8 @@ export class ChatPanel {
     const meta = document.createElement('div');
     meta.className = 'meta';
     meta.textContent = `${item.mine ? 'Вы' : (this.sealedAuthors.get(item.id) ?? this.peerName())} · ${time(item.ts)}${item.pending ? ' · ждёт связи' : ''}`;
-    const kids: (HTMLElement | Node)[] = [meta, ...(item.kind === 'msg' ? this.messageBody(item) : this.fileBody(item)), ...this.reactionRow(item), this.reactionAddButton(item), ...this.deleteButton(item)];
-    if (this.selecting && item.kind === 'msg' && item.mine) kids.unshift(this.selectCheck(item));
+    const kids: (HTMLElement | Node)[] = [meta, ...(item.kind === 'msg' ? this.messageBody(item) : this.fileBody(item)), ...this.reactionRow(item), this.reactionAddButton(item), this.deleteButton(item)];
+    if (this.selecting) kids.unshift(this.selectCheck(item));
     node.replaceChildren(...kids);
     if (focusAct) {
       const buttons = [...node.querySelectorAll<HTMLElement>('button[data-act]')];
@@ -566,20 +618,19 @@ export class ChatPanel {
     return button;
   }
 
-  /** Удаление своего сообщения — у себя и у собеседника; кнопка появляется при наведении */
-  private deleteButton(item: ChatItem): HTMLElement[] {
-    if (item.kind !== 'msg' || !item.mine) return [];
+  /** Удаление — своё у себя и у собеседника, чужое только у себя; кнопка появляется при наведении */
+  private deleteButton(item: ChatItem): HTMLElement {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'msg-delete';
-    button.title = 'Удалить у себя и у собеседника';
+    button.title = item.mine ? 'Удалить у себя и у собеседника' : 'Удалить у себя';
     button.innerHTML = iconSvg('trash');
     Object.assign(button.dataset, { act: 'delete', id: String(item.id) });
-    return [button];
+    return button;
   }
 
-  /** Чекбокс выбора своего сообщения при массовом удалении */
-  private selectCheck(item: MessageItem): HTMLElement {
+  /** Чекбокс выбора при массовом удалении */
+  private selectCheck(item: ChatItem): HTMLElement {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `msg-select${this.selected.has(item.id) ? ' checked' : ''}`;
@@ -773,14 +824,21 @@ export class ChatPanel {
       Object.assign(b.dataset, { act, id: String(t.id) });
       if (primary) b.className = 'primary';
       actions.append(b);
+      return b;
     };
     if (!t.mine && t.status === 'offered') {
       button('accept', 'Принять', true);
       button('reject', 'Отклонить');
     } else if (['offered', 'sending', 'finishing', 'receiving'].includes(t.status)) {
       button('cancel', 'Отменить');
-    } else if (!t.mine && t.status === 'done') {
+    } else if (t.saving) {
+      button('save', 'Сохранение…').disabled = true;
+    } else if (this.chat.hasFile(t)) {
+      // Принятый в «Загрузки», сохранённый или свой, выбранный с диска
       button('reveal', 'Показать в папке');
+    } else if ((t.mine && t.file) || (!t.mine && t.status === 'done' && t.blob)) {
+      // Картинка только в памяти (принятая или своя, вставленная из буфера обмена)
+      button('save', 'Сохранить').title = 'Сохранить в «Загрузки\\DuoStream» и показать в папке';
     }
     if (actions.children.length) parts.push(actions);
     return parts;

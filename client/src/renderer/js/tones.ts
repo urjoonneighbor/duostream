@@ -37,7 +37,7 @@ export const playTestTone = (deviceId: string) =>
     [880, 0.3, 0.25],
   ]);
 
-export type Cue = 'on' | 'off' | 'deafen' | 'undeafen' | 'join' | 'leave' | 'streamStart' | 'streamEnd';
+export type Cue = 'on' | 'off' | 'deafen' | 'undeafen' | 'join' | 'leave' | 'streamStart' | 'streamEnd' | 'message';
 
 const CUES: Record<Cue, Note[]> = {
   on: [
@@ -79,8 +79,17 @@ const CUES: Record<Cue, Note[]> = {
     [659, 0.09, 0.08],
     [523, 0.18, 0.2],
   ],
+  // Сообщение в чате: короткий высокий «тик-так», не путается с подключением собеседника
+  message: [
+    [988, 0, 0.08],
+    [1319, 0.09, 0.12],
+  ],
 };
 
-export function playCue(kind: Cue, deviceId: string): Promise<void> {
-  return playTones(deviceId, CUES[kind], 0.15).catch(() => {});
+/** @param gain множитель громкости 0..1 (настройка громкости звука сообщения) */
+export function playCue(kind: Cue, deviceId: string, gain = 1): Promise<void> {
+  return playTones(deviceId, CUES[kind], 0.15 * gain).catch(() => {});
 }
+
+/** Прослушать звук сообщения из настроек: ошибку устройства вывода показываем, а не глушим */
+export const playMessageCue = (deviceId: string, gain: number) => playTones(deviceId, CUES.message, 0.15 * gain);

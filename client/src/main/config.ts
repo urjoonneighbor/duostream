@@ -46,6 +46,8 @@ export const DEFAULTS: Readonly<Config> = Object.freeze<Config>({
     uiSounds: true, // звуки событий: собеседник подключился/отключился, трансляция началась/закончилась
     reactionSounds: true, // звуки своих реакций у собеседника и у вас
     reactionVolume: 70, // 0..100, % ползунка
+    chatSound: true, // звук входящего сообщения, файла или картинки в чате
+    chatSoundVolume: 60, // 0..100, % ползунка
   },
   // Глобальные горячие клавиши (src/main/hotkeys.ts); null — не назначено. Коды — uiohook.
   hotkeys: {
@@ -213,6 +215,8 @@ export function sanitize(input: unknown): Config {
   a.uiSounds = bool(a.uiSounds, d.audio.uiSounds);
   a.reactionSounds = bool(a.reactionSounds, d.audio.reactionSounds);
   a.reactionVolume = clampInt(a.reactionVolume, 0, 100, d.audio.reactionVolume);
+  a.chatSound = bool(a.chatSound, d.audio.chatSound);
+  a.chatSoundVolume = clampInt(a.chatSoundVolume, 0, 100, d.audio.chatSoundVolume);
 
   const n = c.network;
   n.iceServers = sanitizeIceServers(n.iceServers);

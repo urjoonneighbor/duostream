@@ -411,7 +411,9 @@ static unsafe class Program
         Check(((delegate* unmanaged[Stdcall]<IntPtr, void*, IntPtr*, int>)VTable(d3d)[24])(d3d, &queryDesc, &q), "CreateQuery");
         query = q;
 
-        try { GraphicsCaptureAccess.RequestAccessAsync(GraphicsCaptureAccessKind.Borderless).AsTask().Wait(2000); } catch { }
+        // Без рамки — с Windows 11 / Server 2022 (20348); на Windows 10 этих API нет
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
+            try { GraphicsCaptureAccess.RequestAccessAsync(GraphicsCaptureAccessKind.Borderless).AsTask().Wait(2000); } catch { }
 
         var item = CreateItem(a, out _);
         item.Closed += (_, _) =>
@@ -439,9 +441,11 @@ static unsafe class Program
         var poolSize = item.Size;
         var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, poolSize);
         var session = pool.CreateCaptureSession(item);
-        try { session.IsBorderRequired = false; } catch { }
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
+            try { session.IsBorderRequired = false; } catch { }
         // Главное отличие от захвата Chromium: без этого Windows 11 24H2+ отдаёт кадр не чаще раза в 16 мс
-        try { session.MinUpdateInterval = TimeSpan.FromMilliseconds(1); } catch { }
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100))
+            try { session.MinUpdateInterval = TimeSpan.FromMilliseconds(1); } catch { }
 
         framePeriod = (long)(TimeSpan.TicksPerSecond / fps);
         long tolerance = TimeSpan.TicksPerMillisecond * 3;

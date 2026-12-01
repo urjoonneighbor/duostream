@@ -1,6 +1,6 @@
 // Окно настроек: читает и правит копию stream.config.json.
 import { $, renderList, toast } from './ui.ts';
-import { playTestTone } from './tones.ts';
+import { playMessageCue, playTestTone } from './tones.ts';
 import { AvatarView, avatarFitsResolution } from './avatar.ts';
 import { AvatarEditor } from './avatar-editor.ts';
 import type { AvatarSync } from './avatar-sync.ts';
@@ -92,6 +92,18 @@ export class SettingsDialog {
       $<HTMLInputElement>('#sAllowedIps').value = [...this.allowedIpsInput(), this.viewerIp ?? ''].join('\n');
       this.updateAllowViewer();
     });
+    $('#btnTestChatSound').addEventListener('click', async () => {
+      const button = $<HTMLButtonElement>('#btnTestChatSound');
+      button.disabled = true;
+      try {
+        const volume = Number($<HTMLInputElement>('#sChatSoundVolume').value) / 100;
+        await playMessageCue($<HTMLInputElement>('#sOutput').value, volume * volume); // та же кривая, что у ползунков громкости
+      } catch (err) {
+        toast(`Не удалось вывести звук на это устройство: ${(err as Error).message}`, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
     $('#btnTestOutput').addEventListener('click', async () => {
       const button = $<HTMLButtonElement>('#btnTestOutput');
       button.disabled = true;
@@ -173,6 +185,8 @@ export class SettingsDialog {
     $<HTMLInputElement>('#sSystemAudio').checked = a.captureSystemAudio;
     $<HTMLInputElement>('#sPushToTalk').checked = a.pushToTalk;
     $<HTMLInputElement>('#sUiSounds').checked = a.uiSounds;
+    $<HTMLInputElement>('#sChatSound').checked = a.chatSound;
+    $<HTMLInputElement>('#sChatSoundVolume').value = String(a.chatSoundVolume);
     this.reactionSettings.open(a);
     $<HTMLInputElement>('#sPttRelease').value = String(a.pushToTalkReleaseMs);
     this.recordingAction = null;
@@ -445,6 +459,8 @@ export class SettingsDialog {
       captureSystemAudio: $<HTMLInputElement>('#sSystemAudio').checked,
       pushToTalk: $<HTMLInputElement>('#sPushToTalk').checked,
       uiSounds: $<HTMLInputElement>('#sUiSounds').checked,
+      chatSound: $<HTMLInputElement>('#sChatSound').checked,
+      chatSoundVolume: num('#sChatSoundVolume'),
       pushToTalkReleaseMs: num('#sPttRelease'),
       ...this.reactionSettings.readAudio(),
     });

@@ -10,8 +10,9 @@
 // уходит, как только каналы откроются.
 //
 // Картинки до 25 МБ (скриншоты) показываются в чате миниатюрой: у отправителя — из самого файла,
-// у получателя — из пришедших кусков (они и так проходят через интерфейс). Такие картинки получатель
-// принимает сам, без «Принять», — как в мессенджерах; остальные файлы ждут согласия.
+// у получателя — из пришедших кусков. Такие картинки получатель принимает сам, без «Принять», — как
+// в мессенджерах — и держит только в памяти: в «Загрузки» картинка попадает кнопкой «Сохранить»,
+// иначе поток скриншотов засыпал бы папку. Остальные файлы ждут согласия и пишутся сразу на диск.
 
 const CHUNK = 64 * 1024;
 const HEADER = 12;
@@ -81,15 +82,20 @@ export interface Transfer {
   /** Входящая картинка: её MIME и то, что её приняли без «Принять» */
   imageType?: string | null;
   auto?: boolean;
+  /** Файл на диске: принятый в «Загрузки» или сохранённый кнопкой «Сохранить» */
+  path?: string;
+  /** Идёт «Сохранить» */
+  saving?: boolean;
   // отправка
   file?: File;
   token?: object | null;
   readId?: number | null;
   // приём
   fileId?: number;
-  path?: string;
   writing?: Promise<void>;
   chunks?: ArrayBuffer[] | null;
+  /** Принятая картинка — только в памяти, пока её не сохранят */
+  blob?: Blob | null;
 }
 
 export type ChatItem = MessageItem | Transfer;
@@ -150,12 +156,16 @@ const PEER_REACTIONS = 40; // реакций на сообщения за PEER_R
 const PEER_REACTIONS_MS = 5000;
 const PEER_REACTION_STATES = 6; // сводок за PEER_REACTIONS_MS: честный собеседник шлёт одну на каждое открытие каналов
 const DELETE_BATCH = 500; // id в одном msg-delete-many: больше получатель отбрасывает
+const SAVE_CHUNK = 1 << 20; // «Сохранить» пишет картинку из памяти кусками по 1 МБ
+const IN_FLIGHT: TransferStatus[] = ['offered', 'sending', 'finishing', 'receiving'];
 const REACTION_STATE_ITEMS = 200; // сообщений в сводке: она не больше 256 КБ — предела сообщения канала
 
 export interface ChatEvents {
   change: { item: ChatItem | null };
-  /** Сообщение удалено — своим действием или собеседником */
-  remove: { item: MessageItem };
+  /** Сообщение или файл удалены — своим действием или собеседником */
+  remove: { item: ChatItem };
+  /** Сообщение для пользователя: файл не нашёлся, не удалось сохранить */
+  notice: { text: string; tone: 'warn' | 'error' };
   /**
    * Реакцию на сообщение поставили или сняли.
    * silent — состояние догнали при новом открытии каналов: без звука, анимации и уведомления
@@ -175,6 +185,8 @@ export class Chat extends Emitter<ChatEvents> {
   readonly avatars = new AvatarSync();
   /** Свои реакции ходят по этому же каналу (js/reaction-sync.ts) */
   readonly reactions = new ReactionSync();
+  /** id чужого, удалённого у себя или самим собеседником: повтор того же сообщения или файла после переподключения его не вернёт */
+  private readonly gone = new Set<number>();
   /** Сообщения, на которых мы меняли реакции: их итог уходит сводкой при открытии каналов; порядок — от давних к свежим */
   private readonly reactedItems = new Set<number>();
   private readonly peerReactionRate = new RateWindow(PEER_REACTIONS, PEER_REACTIONS_MS);
@@ -187,6 +199,8 @@ export class Chat extends Emitter<ChatEvents> {
   }
 
   private changed(item: ChatItem | null = null): void {
+    // Удалённое могло ещё дорабатывать (запись, создание файла): интерфейс не должен его вернуть
+    if (item && !this.items.includes(item)) return;
     this.emit('change', { item });
   }
 
@@ -300,43 +314,76 @@ export class Chat extends Emitter<ChatEvents> {
   }
 
   /**
-   * Удалить сообщение у себя и у собеседника. Ещё не ушедшие сообщение, карточку ссылки
-   * и реакции этого id из очереди убираем; если удаление не ушло — оно встанет туда же
-   * и придёт собеседнику после подключения, раньше любых догоняющих карточек
+   * Удалить сообщения и файлы.
+   * Свои — у обоих: собеседнику уходит одно msg-delete или пачки msg-delete-many (не больше DELETE_BATCH id —
+   * больше получатель не примет). Ещё не ушедшие сообщение, карточку ссылки и реакции из очереди убираем;
+   * не ушедшее удаление встаёт в очередь и придёт после подключения.
+   * Чужие — только у себя: у собеседника они остаются, а их id мы больше не принимаем (gone).
+   * Незавершённая передача в обоих случаях отменяется и у собеседника.
    */
-  deleteMessage(id: number): void {
-    this.deleteMessages([id]);
-  }
-
-  /**
-   * Удалить несколько своих сообщений. Собеседнику уходит одно msg-delete или пачки msg-delete-many
-   * (не больше DELETE_BATCH id — больше получатель не примет); у себя каждое — своим событием remove
-   */
-  deleteMessages(ids: number[]): void {
+  deleteItems(ids: number[]): void {
     const wanted = new Set(ids);
-    const items = this.items.filter((i): i is MessageItem => i.kind === 'msg' && i.mine && wanted.has(i.id));
+    const items = this.items.filter((i) => wanted.has(i.id));
     if (!items.length) return;
-    const doomed = new Set(items.map((it) => it.id));
+    const own = new Set(items.filter((i) => i.mine).map((i) => i.id));
     // Сообщение, которое ещё лежит в очереди, собеседник не получал: удалять у него нечего
-    const unsent = new Set(this.outbox.filter((msg) => msg.t === 'msg' && doomed.has(msg.id)).map((msg) => (msg as { id: number }).id));
+    const unsent = new Set(this.outbox.filter((msg) => msg.t === 'msg' && own.has(msg.id)).map((msg) => (msg as { id: number }).id));
     // Сообщение, карточку и реакции этих id собеседник ещё не получил — из очереди их убираем
-    this.outbox = this.outbox.filter((msg) => !((msg.t === 'msg' || msg.t === 'msg-preview' || msg.t === 'reaction') && doomed.has(msg.id)));
-    this.removeItems(items);
-    const sent = [...doomed].filter((id) => !unsent.has(id));
+    this.outbox = this.outbox.filter((msg) => !((msg.t === 'msg' || msg.t === 'msg-preview' || msg.t === 'reaction') && wanted.has(msg.id)));
+    for (const item of items) if (!item.mine) this.gone.add(item.id);
+    // Здесь же уходит отмена незавершённых передач — раньше удаления: собеседник на прежней версии
+    // удалять файлы не умеет, но передачу остановит
+    this.removeItems(items, true);
+    const sent = [...own].filter((id) => !unsent.has(id));
     const controls: Control[] = [];
     if (sent.length === 1) controls.push({ t: 'msg-delete', id: sent[0] });
     else for (let i = 0; i < sent.length; i += DELETE_BATCH) controls.push({ t: 'msg-delete-many', ids: sent.slice(i, i + DELETE_BATCH) });
-    for (const msg of controls) if (!this.sendControl(msg)) this.outbox.push(msg);
+    for (const msg of controls) this.sendOrQueue(msg);
   }
 
-  /** Убрать сообщения из ленты: и свои, и удалённые собеседником */
-  private removeItems(items: MessageItem[]): void {
-    const doomed = new Set(items);
-    for (let i = this.items.length - 1; i >= 0; i--) if (doomed.has(this.items[i] as MessageItem)) this.items.splice(i, 1);
+  /** Отправить сейчас или, без связи, — при следующем открытии каналов */
+  private sendOrQueue(msg: Control): void {
+    if (!this.sendControl(msg)) this.outbox.push(msg);
+  }
+
+  /**
+   * Убрать из ленты. Событие remove — раньше, чем освобождается миниатюра: интерфейс ещё может сверить её с открытой.
+   * @param ourAction удаляем мы: незавершённую передачу отменяем и у собеседника
+   */
+  private removeItems(items: ChatItem[], ourAction: boolean): void {
+    const doomed = new Set<ChatItem>(items);
+    for (let i = this.items.length - 1; i >= 0; i--) if (doomed.has(this.items[i])) this.items.splice(i, 1);
     for (const item of items) {
       this.reactedItems.delete(item.id);
       this.emit('remove', { item });
+      if (item.kind === 'file') this.disposeTransfer(item, ourAction);
     }
+  }
+
+  /**
+   * Передача удалена: остановить её, у получателя — стереть недокачанный файл, освободить память и миниатюру.
+   * Файл, который уже лежит в «Загрузках» (приняли или сохранили), остаётся: его туда положили по своей воле
+   */
+  private disposeTransfer(t: Transfer, ourAction: boolean): void {
+    if (ourAction && IN_FLIGHT.includes(t.status)) {
+      this.sendOrQueue(!t.mine && t.status === 'offered' ? { t: 'file-reject', id: t.id } : { t: 'file-cancel', id: t.id });
+    } else if (ourAction && !t.mine && t.status === 'done') {
+      // Подтверждение приёма могло потеряться при обрыве; повтор из onOpen после удаления не уйдёт — шлём сейчас
+      this.sendOrQueue({ t: 'file-received', id: t.id });
+    }
+    t.token = null;
+    t.chunks = null;
+    t.blob = null;
+    if (!t.mine && t.fileId !== undefined && t.status !== 'done') {
+      t.status = 'cancelled'; // до abort: ошибка недописанных кусков в onChunk тогда молчит
+      void window.duo.files.abort(t.fileId).catch(() => {});
+    } else if (IN_FLIGHT.includes(t.status)) {
+      t.status = 'cancelled';
+    }
+    if (t.mine) this.closeReader(t);
+    this.transfers.delete(t.id);
+    if (t.preview?.startsWith('blob:')) URL.revokeObjectURL(t.preview);
+    t.preview = null;
   }
 
   /**
@@ -376,6 +423,7 @@ export class Chat extends Emitter<ChatEvents> {
     const t = 'id' in msg ? this.transfers.get(msg.id) : undefined;
     switch (msg.t) {
       case 'msg': {
+        if (this.gone.has(msg.id) || this.items.some((i) => i.id === msg.id)) break; // удалённое у себя не возвращается
         const item: MessageItem = { kind: 'msg', id: msg.id, mine: false, text: String(msg.text ?? '').slice(0, 20_000), ts: Number(msg.ts) || Date.now() };
         this.items.push(item);
         this.changed(item);
@@ -391,24 +439,27 @@ export class Chat extends Emitter<ChatEvents> {
         break;
       }
       case 'msg-delete': {
-        // Собеседник удалил своё сообщение; чужой id не может удалить наше
-        const item = this.items.find((i): i is MessageItem => i.kind === 'msg' && !i.mine && i.id === msg.id);
-        if (item) this.removeItems([item]);
+        // Собеседник удалил своё сообщение или файл; чужой id не может удалить наше
+        if (typeof msg.id !== 'number') break;
+        this.gone.add(msg.id);
+        const item = this.items.find((i) => !i.mine && i.id === msg.id);
+        if (item) this.removeItems([item], false);
         break;
       }
       case 'msg-delete-many': {
         // То же массовое удаление у собеседника: чужие id наших сообщений не трогаем, пачка — не больше DELETE_BATCH
         if (!Array.isArray(msg.ids) || msg.ids.length > DELETE_BATCH) break;
         const ids = new Set(msg.ids.filter((v): v is number => typeof v === 'number'));
-        const items = this.items.filter((i): i is MessageItem => i.kind === 'msg' && !i.mine && ids.has(i.id));
-        if (items.length) this.removeItems(items);
+        for (const id of ids) this.gone.add(id);
+        const items = this.items.filter((i) => !i.mine && ids.has(i.id));
+        if (items.length) this.removeItems(items, false);
         break;
       }
       case 'reaction':
         this.onPeerReaction(msg);
         break;
       case 'file-offer':
-        if (t) return; // повторное предложение после переподключения
+        if (t || this.gone.has(msg.id)) return; // повторное предложение после переподключения или удалённое
         {
           const name = String(msg.name ?? 'файл');
           const size = Number(msg.size) || 0;
@@ -571,7 +622,14 @@ export class Chat extends Emitter<ChatEvents> {
    */
   private async readChunk(t: Transfer, from: number, to: number): Promise<ArrayBuffer> {
     const file = t.file!;
-    if (t.readId === undefined) t.readId = await window.duo.files.openRead(file).catch(() => null);
+    if (t.readId === undefined) {
+      t.readId = await window.duo.files.openRead(file).catch(() => null);
+      // Пока файл открывался, передачу отменили или удалили: иначе дескриптор провисел бы до выхода
+      if (this.transfers.get(t.id) !== t || t.status !== 'sending') {
+        this.closeReader(t);
+        throw new Error('отменено');
+      }
+    }
     if (t.readId === null) return file.slice(from, to).arrayBuffer();
     const bytes = await window.duo.files.read(t.readId, from, to - from);
     return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
@@ -588,12 +646,23 @@ export class Chat extends Emitter<ChatEvents> {
     const t = this.transfers.get(id);
     if (!t || t.mine || t.status !== 'offered') return;
     try {
-      const { id: fileId, path } = await window.duo.files.create(t.name);
-      Object.assign(t, { fileId, path, received: 0, writing: Promise.resolve(), chunks: t.imageType ? [] : null });
+      if (t.imageType) {
+        // Картинка — только в память: в «Загрузки» её кладёт «Сохранить»
+        Object.assign(t, { received: 0, writing: Promise.resolve(), chunks: [] });
+      } else {
+        const { id: fileId, path } = await window.duo.files.create(t.name);
+        // Пока создавался файл, передачу могли отменить или удалить — тогда он не нужен
+        if (this.transfers.get(id) !== t || t.status !== 'offered') {
+          void window.duo.files.abort(fileId).catch(() => {});
+          return;
+        }
+        Object.assign(t, { fileId, path, received: 0, writing: Promise.resolve(), chunks: null });
+      }
       this.setStatus(t, 'receiving');
       this.sendControl({ t: 'file-accept', id: t.id, offset: 0 });
       if (t.size === 0) void this.completeReceive(t);
     } catch (err) {
+      if (this.transfers.get(id) !== t) return; // удалили, пока создавался файл
       t.error = (err as Error).message;
       this.setStatus(t, 'error');
       this.sendControl({ t: 'file-cancel', id: t.id });
@@ -617,26 +686,37 @@ export class Chat extends Emitter<ChatEvents> {
     const data = buffer.slice(HEADER);
     t.received += data.byteLength;
     t.chunks?.push(data);
-    const fileId = t.fileId!;
-    t.writing = (t.writing ?? Promise.resolve()).then(() => window.duo.files.write(fileId, offset, data));
-    t.writing.catch((err: Error) => {
-      if (t.status !== 'receiving') return;
-      t.error = err.message;
-      this.finishCancelled(t, `ошибка записи: ${err.message}`);
-    });
+    const fileId = t.fileId;
+    if (fileId !== undefined) {
+      t.writing = (t.writing ?? Promise.resolve()).then(() => window.duo.files.write(fileId, offset, data));
+      t.writing.catch((err: Error) => {
+        if (t.status !== 'receiving') return;
+        t.error = err.message;
+        this.finishCancelled(t, `ошибка записи: ${err.message}`);
+      });
+    }
     this.progress(t, t.received);
     if (t.received >= t.size) void this.completeReceive(t);
   }
 
   private async completeReceive(t: Transfer): Promise<void> {
+    // Передачу могли отменить или удалить, пока дописывались куски: её файл тогда уже стёрт, память освобождена
+    const alive = () => this.transfers.get(t.id) === t && t.status === 'receiving';
     try {
       await t.writing;
-      await window.duo.files.close(t.fileId!);
-      if (t.chunks) t.preview = URL.createObjectURL(new Blob(t.chunks, { type: t.imageType ?? '' }));
+      if (!alive()) return;
+      if (t.fileId !== undefined) await window.duo.files.close(t.fileId);
+      if (!alive()) return;
+      if (t.chunks) {
+        t.blob = new Blob(t.chunks, { type: t.imageType ?? '' });
+        t.preview = URL.createObjectURL(t.blob);
+      }
       t.chunks = null;
       this.setStatus(t, 'done');
       this.sendControl({ t: 'file-received', id: t.id });
     } catch (err) {
+      // Отменили или удалили во время записи: недописанные куски падают с «файл не открыт» — это не ошибка приёма
+      if (!alive()) return;
       t.error = (err as Error).message;
       this.setStatus(t, 'error');
     }
@@ -655,13 +735,68 @@ export class Chat extends Emitter<ChatEvents> {
     t.token = null;
     t.chunks = null;
     t.error = reason;
-    if (!t.mine && t.fileId) void window.duo.files.abort(t.fileId); // недокачанный файл удаляем
+    if (!t.mine && t.fileId) {
+      void window.duo.files.abort(t.fileId); // недокачанный файл удаляем
+      t.path = undefined; // и показывать в папке нечего
+    }
     this.setStatus(t, 'cancelled');
   }
 
-  reveal(id: number): void {
+  /** Есть файл на диске, который можно показать: принятый или сохранённый в «Загрузки», свой — выбранный с диска */
+  hasFile(t: Transfer): boolean {
+    if (!t.mine) return Boolean(t.path) && t.status === 'done'; // недокачанное при отмене или ошибке стёрто
+    return Boolean(t.path || (t.file && window.duo.files.hasPath(t.file)));
+  }
+
+  /** «Показать в папке»: файл в «Загрузках» или, у своего, — там, откуда его выбрали */
+  async reveal(id: number): Promise<void> {
     const t = this.transfers.get(id);
-    if (t?.path) void window.duo.files.reveal(t.path);
+    if (!t) return;
+    let found = false;
+    if (t.path) found = await window.duo.files.reveal(t.path);
+    else if (t.mine && t.file) found = await window.duo.files.revealOwn(t.file);
+    if (found) return;
+    // Сохранённую копию картинки убрали, а сама картинка ещё в памяти — снова предлагаем «Сохранить»
+    const inMemory = t.mine ? t.file && !window.duo.files.hasPath(t.file) : t.blob;
+    if (t.path && inMemory && this.transfers.get(id) === t) {
+      t.path = undefined;
+      this.changed(t);
+      this.emit('notice', { text: 'Сохранённой копии нет на месте — картинку можно сохранить заново', tone: 'warn' });
+      return;
+    }
+    this.emit('notice', { text: 'Файла нет на месте: его переместили или удалили', tone: 'warn' });
+  }
+
+  /**
+   * «Сохранить»: картинку из памяти (принятую или свою, вставленную из буфера обмена) — в «Загрузки\DuoStream»
+   * тем же путём, что и принятые файлы (имя очищается, повтор — «имя (2)»), и показать в папке
+   */
+  async save(id: number): Promise<void> {
+    const t = this.transfers.get(id);
+    if (!t || t.saving) return;
+    if (t.path) return this.reveal(id);
+    const data: Blob | null | undefined = t.mine ? t.file : t.blob;
+    if (!data) return;
+    t.saving = true;
+    this.changed(t);
+    let fileId: number | undefined;
+    try {
+      const created = await window.duo.files.create(t.name);
+      fileId = created.id;
+      for (let offset = 0; offset < data.size; offset += SAVE_CHUNK) {
+        await window.duo.files.write(fileId, offset, await data.slice(offset, offset + SAVE_CHUNK).arrayBuffer());
+      }
+      await window.duo.files.close(fileId);
+      fileId = undefined;
+      t.path = created.path;
+      if (this.transfers.get(id) === t) await window.duo.files.reveal(created.path);
+    } catch (err) {
+      if (fileId !== undefined) void window.duo.files.abort(fileId).catch(() => {});
+      this.emit('notice', { text: `Не удалось сохранить: ${(err as Error)?.message ?? err}`, tone: 'error' });
+    } finally {
+      t.saving = false;
+      if (this.transfers.get(id) === t) this.changed(t);
+    }
   }
 
   /** Отключились совсем: незавершённые передачи прерываем, недокачанное удаляем */

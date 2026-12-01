@@ -72,6 +72,10 @@ export interface Config {
     reactionSounds: boolean;
     /** Громкость звука реакций, 0..100 */
     reactionVolume: number;
+    /** Звук входящего сообщения, файла или картинки в чате: вкл/выкл */
+    chatSound: boolean;
+    /** Громкость звука сообщения, 0..100 */
+    chatSoundVolume: number;
   };
   hotkeys: Record<HotkeyAction, HotkeyBinding | null>;
   network: {
