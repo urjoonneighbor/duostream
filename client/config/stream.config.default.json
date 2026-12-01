@@ -37,7 +37,9 @@
     "systemAudioBitrateKbps": 160,
     "pushToTalk": false,
     "pushToTalkReleaseMs": 150,
-    "uiSounds": true
+    "uiSounds": true,
+    "chatSound": true,
+    "chatSoundVolume": 60
   },
   "hotkeys": {
     "toggleMute": { "key": 50, "ctrl": true, "shift": true, "alt": false, "meta": false, "label": "Ctrl + Shift + M" },

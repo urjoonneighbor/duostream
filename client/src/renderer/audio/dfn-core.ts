@@ -6,6 +6,8 @@ import type { Ort, OrtSession, OrtTensor } from './ort-types.ts';
 
 export const DFN_FRAME = 480; // 10 мс @ 48 кГц — шаг STFT модели
 const STATE_SIZE = 45304;
+/** Задержка очищенного звука: окно STFT (10 мс) + заглядывание вперёд на 2 кадра — 30 мс */
+export const DFN_DELAY = 1440;
 
 export class DfnDenoiser {
   /** @param model denoiser_model.onnx */
@@ -20,7 +22,12 @@ export class DfnDenoiser {
   private readonly ort: Ort;
   private readonly session: OrtSession;
   private readonly input = new Float32Array(DFN_FRAME);
-  private readonly limit = new Float32Array(1);
+  /** Модели предел всегда 0: свой она подмешивает со сдвигом (см. setAttenuationLimit) */
+  private readonly noLimit = new Float32Array(1);
+  /** Доля исходного звука в выходе: 10^(−предел/20), 0 — без предела */
+  private mix = 0;
+  /** Исходный звук за последние DFN_DELAY отсчётов — выровнен с очищенным */
+  private readonly history = new Float32Array(DFN_DELAY + DFN_FRAME);
   private states!: OrtTensor;
   /** Оценка SNR последнего кадра, дБ (выход модели lsnr) */
   lsnr = 0;
@@ -33,14 +40,20 @@ export class DfnDenoiser {
 
   reset(): void {
     this.states = new this.ort.Tensor('float32', new Float32Array(STATE_SIZE), [STATE_SIZE]);
+    this.history.fill(0);
   }
 
   /**
    * Предел подавления: шум ослабляется не больше чем на db дБ (остаток звучит естественнее).
    * 0 — без предела, максимальное подавление.
+   *
+   * Вход atten_lim_db самой модели не используется: экспорт torchDF подмешивает исходный звук
+   * с задержкой 40 мс к очищенному с задержкой 30 мс — голос звучит дважды со сдвигом 10 мс,
+   * гребёнкой, «роботом». Подмешиваем сами, с той же задержкой, что у очищенного
    */
   setAttenuationLimit(db: number): void {
-    this.limit[0] = Math.max(0, db);
+    const limit = Math.max(0, db);
+    this.mix = limit > 0 ? 10 ** (-limit / 20) : 0;
   }
 
   /** @param frame ровно DFN_FRAME отсчётов 48 кГц; возвращает кадр с задержкой 30 мс */
@@ -51,9 +64,13 @@ export class DfnDenoiser {
     const result = await this.session.run({
       input_frame: new Tensor('float32', this.input, [DFN_FRAME]),
       states: this.states,
-      atten_lim_db: new Tensor('float32', this.limit, []),
+      atten_lim_db: new Tensor('float32', this.noLimit, []),
     });
     const enhanced = result.enhanced_audio_frame.data as Float32Array;
+    // Исходный звук, выровненный с очищенным: history[0..DFN_FRAME) — вход DFN_DELAY отсчётов назад
+    const h = this.history;
+    h.copyWithin(0, DFN_FRAME);
+    h.set(frame, DFN_DELAY);
     // Рекуррентная сеть может «разойтись» на патологическом входе — тогда начинаем с чистого состояния
     if (!Number.isFinite(enhanced[0]) || !Number.isFinite(enhanced[DFN_FRAME - 1])) {
       this.reset();
@@ -62,7 +79,9 @@ export class DfnDenoiser {
     }
     this.states = result.new_states;
     this.lsnr = (result.lsnr.data as Float32Array)[0];
-    output.set(enhanced);
+    const mix = this.mix;
+    if (mix > 0) for (let i = 0; i < DFN_FRAME; i++) output[i] = mix * h[i] + (1 - mix) * enhanced[i];
+    else output.set(enhanced);
     return output;
   }
 }

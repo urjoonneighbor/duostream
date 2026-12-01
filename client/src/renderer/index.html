@@ -88,7 +88,7 @@
         <header>
           <h3>Чат</h3>
           <span class="hint" id="chatStatus"></span>
-          <button type="button" class="icon-btn ghost" id="chatSelect" title="Выбрать свои сообщения для удаления" aria-pressed="false" data-icon="select"></button>
+          <button type="button" class="icon-btn ghost" id="chatSelect" title="Выбрать сообщения и файлы для удаления" aria-pressed="false" data-icon="select"></button>
           <button type="button" class="icon-btn ghost" id="chatClose" title="Закрыть" data-icon="close"></button>
         </header>
         <div class="chat-select" id="chatSelectBar" hidden>
@@ -390,6 +390,14 @@
           </div>
           <label class="check"><input type="checkbox" id="sSystemAudio" /><span>Стример: по умолчанию передавать системный звук</span></label>
           <label class="check"><input type="checkbox" id="sUiSounds" /><span>Звуки событий: собеседник подключился или вышел, трансляция началась или закончилась</span></label>
+          <label class="check"><input type="checkbox" id="sChatSound" /><span>Звук сообщения в чате: новое сообщение, файл или картинка от собеседника (при потоке сообщений — не чаще раза в 10 секунд)</span></label>
+          <div class="chat-sound-volume">
+            <label class="volume">
+              <span>Громкость звука сообщения</span>
+              <input type="range" id="sChatSoundVolume" min="0" max="100" step="5" />
+            </label>
+            <button type="button" id="btnTestChatSound">Прослушать</button>
+          </div>
           <p class="hint">
             При трансляции окна передаётся звук только его приложения (другие окна, музыка и уведомления зритель
             не услышит). При трансляции экрана — весь системный звук, кроме звуков самого DuoStream, поэтому

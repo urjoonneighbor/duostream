@@ -166,7 +166,7 @@ interface AppState {
   playback: { voice: Playback; system: Playback };
   overlayActive: boolean;
   /** Последнее входящее сообщение — в оверлей */
-  lastChat: { from: string; text: string; at: number } | null;
+  lastChat: { id: number; from: string; text: string; at: number } | null;
   /** Последняя реакция собеседника на трансляцию — в оверлей */
   lastReaction: { text: string; at: number } | null;
   /** Чем рисует окно в этом запуске: выбирается при старте по роли из настроек */
@@ -1424,6 +1424,25 @@ function uiCue(kind: Cue): void {
   if (state.cfg.audio.uiSounds) void playCue(kind, state.cfg.audio.outputDeviceId);
 }
 
+/** Пауза во входящих, после которой следующее снова звучит: поток сообщений или скриншотов — один сигнал */
+const CHAT_CUE_QUIET_MS = 1500;
+/** Пока поток не стихает — напоминание не чаще */
+const CHAT_CUE_REPEAT_MS = 10_000;
+let lastIncomingAt = -Infinity;
+let lastChatCueAt = -Infinity;
+
+/** Входящее в чате (сообщение, файл, картинка): короткий сигнал, если он включён в настройках */
+function chatCue(): void {
+  const now = performance.now();
+  const quiet = now - lastIncomingAt >= CHAT_CUE_QUIET_MS;
+  lastIncomingAt = now;
+  const { chatSound, chatSoundVolume, outputDeviceId } = state.cfg.audio;
+  if (!chatSound || chatSoundVolume <= 0) return;
+  if (!quiet && now - lastChatCueAt < CHAT_CUE_REPEAT_MS) return;
+  lastChatCueAt = now;
+  void playCue('message', outputDeviceId, sliderGain(chatSoundVolume / 100));
+}
+
 /** Своё состояние для собеседника: 'on' | 'off' | 'ptt' | 'none' (нет микрофона) */
 function micPresence(): MicPresence {
   if (!state.mic) return 'none';
@@ -2357,6 +2376,7 @@ async function init(): Promise<void> {
     canSend: () => Boolean(state.peer),
     avatar: chatAvatar,
     openReactionSettings: () => openSettings('reactions'),
+    onIncoming: () => chatCue(),
   });
   reactionLayer = new ReactionLayer($('#reactionLayer'), state.chat.reactions);
   streamReactionPicker = new ReactionPicker($('#reactionPanel'), state.chat.reactions, {
@@ -2401,8 +2421,12 @@ async function init(): Promise<void> {
   state.chat.on('change', ({ item }) => {
     if (item && !item.mine && (item.kind === 'msg' || item.status === 'offered')) {
       const text = item.kind === 'msg' ? hideSpoilers(item.text) : `файл «${item.name}»`;
-      state.lastChat = { from: state.peer?.name ?? 'Собеседник', text: text.slice(0, 200), at: Date.now() };
+      state.lastChat = { id: item.id, from: state.peer?.name ?? 'Собеседник', text: text.slice(0, 200), at: Date.now() };
     }
+  });
+  // Удалённое не должно оставаться в оверлее
+  state.chat.on('remove', ({ item }) => {
+    if (state.lastChat?.id === item.id) state.lastChat = null;
   });
 }
 

@@ -21,6 +21,7 @@ import {
   session,
   shell,
   Menu,
+  nativeImage,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   type Streams,
@@ -337,6 +338,14 @@ function registerIpc() {
     overlay.update(state && typeof state === 'object' ? (state as OverlayState) : { active: false });
   });
 
+  // Непрочитанные в чате — на значке в трее и на кнопке окна в панели задач (картинки рисует страница)
+  ipcMain.on('tray:unread', (event, count, icon, overlay) => {
+    if (!isTrustedSender(event) || event.sender !== mainWindow?.webContents) return;
+    const png = (data: unknown) => (data instanceof ArrayBuffer || data instanceof Uint8Array) && data.byteLength <= 65536 ? nativeImage.createFromBuffer(Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data)) : null;
+    const n = Math.max(0, Math.min(9999, Math.floor(Number(count) || 0)));
+    tray.setUnread(n, n ? png(icon) : null, n ? png(overlay) : null);
+  });
+
   // Приём файлов из чата (src/main/downloads.ts)
   ipcMain.handle('file:create', (event, name) => {
     if (!isTrustedSender(event)) throw new Error('forbidden');
@@ -369,10 +378,33 @@ function registerIpc() {
   });
   ipcMain.handle('file:reveal', (event, file) => {
     if (!isTrustedSender(event)) throw new Error('forbidden');
-    // Показываем только файлы из папки загрузок DuoStream
+    // Показываем только файлы из папки загрузок DuoStream (регистр и вид разделителей на Windows не важны)
     const dir = path.join(app.getPath('downloads'), 'DuoStream');
     const target = path.resolve(String(file ?? ''));
-    if (target.startsWith(dir + path.sep)) shell.showItemInFolder(target);
+    const rel = path.relative(dir, target);
+    // Выход из папки — только сегмент «..» целиком: файл «..заметки.txt» внутри неё законен
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+    if (!fs.existsSync(target)) {
+      // Файл переместили или удалили — хотя бы папка, если она есть
+      if (fs.existsSync(dir)) void shell.openPath(dir);
+      return false;
+    }
+    shell.showItemInFolder(target);
+    return true;
+  });
+  // Свой отправленный файл — там, откуда его выбрали; путь даёт preload из самого File (webUtils.getPathForFile)
+  ipcMain.handle('file:reveal-own', (event, file) => {
+    if (!isTrustedSender(event)) throw new Error('forbidden');
+    const target = path.resolve(String(file ?? ''));
+    if (!path.isAbsolute(target)) return false;
+    if (!fs.existsSync(target)) {
+      // Файл переместили или удалили — хотя бы папка, откуда его выбирали, если она есть
+      const dir = path.dirname(target);
+      if (fs.existsSync(dir)) void shell.openPath(dir);
+      return false;
+    }
+    shell.showItemInFolder(target);
+    return true;
   });
 
   // Своя аватарка (src/main/avatar.ts)
