@@ -126,8 +126,9 @@ async function drain(): Promise<void> {
       const started = performance.now();
       const out = await denoiser.process(frame);
       if (denoiser instanceof DfnDenoiser && options.gate) {
-        // Речь или нет — по входу: очищенный звук отстаёт на 30 мс, порог успевает открыться к слову
-        gate.observe(frame, out);
+        // Речь или нет — по входу: очищенный звук отстаёт на 30 мс, а порог применяется ещё позже (запас на
+        // опоздание Silero). Сколько шумодав оставил — по входу и выходу одного момента
+        gate.observe(denoiser.alignedInput, denoiser.enhanced);
         const speech = vad ? gate.speechByVad(await vad.push(frame)) : gate.speechByLsnr(denoiser.lsnr);
         gate.process(out, speech);
         if (gate.open) stats.gateOpen++;

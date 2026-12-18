@@ -284,7 +284,7 @@ async function createDenoiser(model: string, limitDb: number, gate: boolean): Pr
     process: async (frame: Float32Array) => {
       const prob = await vad.push(frame);
       const out = await dfn.process(frame);
-      voiceGate.observe(frame, out);
+      voiceGate.observe(dfn.alignedInput, dfn.enhanced);
       return voiceGate.process(out, voiceGate.speechByVad(prob));
     },
   };

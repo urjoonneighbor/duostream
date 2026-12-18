@@ -408,6 +408,18 @@ textarea {
   width: 16px;
   height: 16px;
 }
+.call-timer {
+  margin-left: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.call-timer[hidden] {
+  display: none;
+}
 .stage.chat-open .hud {
   right: 384px;
 }
@@ -777,6 +789,11 @@ body.fs .controls {
   transition:
     opacity 0.25s,
     transform 0.25s;
+}
+/* Чат — над нижней панелью: она поверх сцены и иначе закрывает поле ввода. Когда панель прячется,
+   чат не прыгает вниз — набор текста её всё равно возвращает */
+body.fs .chat {
+  bottom: calc(var(--controls-h, 58px) + 12px);
 }
 body.fs.idle .controls {
   opacity: 0;

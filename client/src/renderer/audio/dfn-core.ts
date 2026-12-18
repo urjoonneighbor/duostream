@@ -28,6 +28,12 @@ export class DfnDenoiser {
   private mix = 0;
   /** Исходный звук за последние DFN_DELAY отсчётов — выровнен с очищенным */
   private readonly history = new Float32Array(DFN_DELAY + DFN_FRAME);
+  /**
+   * Последний кадр: вход, совпадающий по времени с очищенным, и очищенный до подмешивания входа (предел).
+   * По ним голосовой порог сверяет, сколько шумодав оставил, — без сдвига на 30 мс и без подмешанного
+   */
+  readonly alignedInput = new Float32Array(DFN_FRAME);
+  readonly enhanced = new Float32Array(DFN_FRAME);
   private states!: OrtTensor;
   /** Оценка SNR последнего кадра, дБ (выход модели lsnr) */
   lsnr = 0;
@@ -71,12 +77,16 @@ export class DfnDenoiser {
     const h = this.history;
     h.copyWithin(0, DFN_FRAME);
     h.set(frame, DFN_DELAY);
+    this.alignedInput.set(h.subarray(0, DFN_FRAME));
     // Рекуррентная сеть может «разойтись» на патологическом входе — тогда начинаем с чистого состояния
     if (!Number.isFinite(enhanced[0]) || !Number.isFinite(enhanced[DFN_FRAME - 1])) {
       this.reset();
       output.set(frame);
+      this.alignedInput.set(frame);
+      this.enhanced.set(frame);
       return output;
     }
+    this.enhanced.set(enhanced);
     this.states = result.new_states;
     this.lsnr = (result.lsnr.data as Float32Array)[0];
     const mix = this.mix;
@@ -91,29 +101,45 @@ export class DfnDenoiser {
  * глушит микрофон полностью. Решение «говорит / молчит» принимает не громкость, а распознаватель речи
  * (Silero VAD, vad-core.ts) или, если его нет, оценка SNR самой DeepFilterNet3 (lsnr). Поэтому тихий
  * голос не обрезается, а громкий вентилятор, скрип или шмыганье порог не открывают.
- * Решение считается по входу, а очищенный звук отстаёт на 30 мс — начало слова не теряется.
+ *
+ * Silero узнаёт речь с опозданием: вероятность переходит 0,5 через 30–60 мс после начала слова, а очищенный
+ * звук отстаёт от входа всего на 30 мс. Поэтому порог применяется к звуку ещё на LOOKAHEAD_MS позже решения —
+ * к тому моменту, как слово дошло до выхода, порог уже открыт, и первые согласные не съедаются.
  *
  * Silero изредка на мгновение принимает за речь шумные всплески (смыв унитаза, плеск, бульканье),
  * и порог открывался на 250 мс. DeepFilterNet3 такие звуки при этом считает шумом и убирает почти
  * целиком (−50…−60 дБ), а от речи даже на громком фоне оставляет большую часть (обычно −1…−7 дБ).
- * Поэтому порог открывается, только если модель оставила хотя бы OPEN_KEEP_DB; уже открытый порог
- * держится по одному Silero, чтобы речь на шумном фоне не рвалась.
+ * Поэтому порог открывается, только если модель оставила хотя бы OPEN_KEEP_DB. Сверяются вход и очищенный
+ * звук одного и того же момента (DfnDenoiser.alignedInput / enhanced), иначе в начале слова громкий вход
+ * сравнивался бы с ещё тихим выходом 30-мс давности и порог открывался бы позже.
+ *
+ * Открывается порог уверенной речью (Silero ≥ OPEN_PROB), а держится и неуверенной (≥ HOLD_PROB): смех
+ * и протяжные звуки Silero оценивает ниже речи, и с прежним 0,35 порог захлопывался посреди смеха.
+ * Ниже 0,25 держать нельзя — тогда проходит шмыганье и скрип между фразами (scripts/test-denoiser.mts --noise=human).
+ * Удерживать по тому, сколько звука оставил шумодав, тоже пробовали: громкое шмыганье он сохраняет так же, как смех.
  */
 const OPEN_KEEP_DB = -20;
+const OPEN_PROB = 0.5;
+const HOLD_PROB = 0.25;
+const LOOKAHEAD_MS = 40;
 
 export class VoiceGate {
   private readonly holdFrames: number;
   private readonly attackStep: number;
   private readonly releaseStep: number;
+  /** На сколько кадров выход порога отстаёт от входа process() */
+  readonly lookaheadFrames: number;
+  private readonly delay: Float32Array[] = [];
   private gain = 0;
   private holdLeft = 0;
   private energyIn = 0;
   private energyOut = 0;
 
-  constructor({ holdMs = 250, attackMs = 5, releaseMs = 80, frame = DFN_FRAME, sampleRate = 48000 } = {}) {
+  constructor({ holdMs = 300, attackMs = 5, releaseMs = 80, lookaheadMs = LOOKAHEAD_MS, frame = DFN_FRAME, sampleRate = 48000 } = {}) {
     this.holdFrames = Math.round((holdMs / 1000) * (sampleRate / frame));
     this.attackStep = 1 / ((attackMs / 1000) * sampleRate);
     this.releaseStep = 1 / ((releaseMs / 1000) * sampleRate);
+    this.lookaheadFrames = Math.round((lookaheadMs / 1000) * (sampleRate / frame));
     this.reset();
   }
 
@@ -122,6 +148,7 @@ export class VoiceGate {
     this.holdLeft = 0;
     this.energyIn = 0;
     this.energyOut = 0;
+    this.delay.length = 0;
   }
 
   get open(): boolean {
@@ -133,7 +160,7 @@ export class VoiceGate {
     return 10 * Math.log10((this.energyOut + 1e-12) / (this.energyIn + 1e-12));
   }
 
-  /** Учитывает кадр до и после шумодава — до process() */
+  /** Учитывает кадр до и после шумодава (одного и того же момента) — до process() */
   observe(input: Float32Array, output: Float32Array): void {
     let a = 0;
     let b = 0;
@@ -143,10 +170,10 @@ export class VoiceGate {
     this.energyOut = 0.8 * this.energyOut + 0.2 * b;
   }
 
-  /** Речь по Silero: открыть с 0,5 (если шумодав не счёл звук шумом), держать открытым, пока не ниже 0,35 */
+  /** Речь по Silero: открыть с OPEN_PROB (если шумодав не счёл звук шумом), держать открытым, пока не ниже HOLD_PROB */
   speechByVad(prob: number): boolean {
-    if (this.open) return prob >= 0.35;
-    return prob >= 0.5 && this.keepDb >= OPEN_KEEP_DB;
+    if (this.open) return prob >= HOLD_PROB;
+    return prob >= OPEN_PROB && this.keepDb >= OPEN_KEEP_DB;
   }
 
   /** Речь по оценке SNR DeepFilterNet3 (если Silero не загрузился) */
@@ -154,10 +181,19 @@ export class VoiceGate {
     return lsnr >= -5;
   }
 
-  /** Применяет порог к кадру на месте. speech — в этом кадре речь. */
+  /**
+   * Применяет порог на месте: решение по этому кадру (speech — в нём речь) — к звуку lookaheadFrames кадров
+   * назад; в samples возвращается тот, более ранний кадр
+   */
   process(samples: Float32Array, speech: boolean): Float32Array {
     if (speech) this.holdLeft = this.holdFrames;
     else if (this.holdLeft > 0) this.holdLeft--;
+    if (this.lookaheadFrames > 0) {
+      this.delay.push(samples.slice());
+      const earlier = this.delay.length > this.lookaheadFrames ? this.delay.shift()! : null;
+      if (earlier && earlier.length === samples.length) samples.set(earlier);
+      else samples.fill(0); // первые кадры после сброса — тишина, пока не наберётся запас
+    }
     const target = this.holdLeft > 0 ? 1 : 0;
     for (let i = 0; i < samples.length; i++) {
       if (this.gain < target) this.gain = Math.min(target, this.gain + this.attackStep);

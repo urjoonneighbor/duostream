@@ -68,7 +68,8 @@ duostream/
 │  ├─ 02-port-forwarding.md      ← проброс портов на роутере и брандмауэр Windows
 │  ├─ 03-static-ip.md            ← белый статический IP у провайдера
 │  ├─ 04-optional-turn.md        ← резервный TURN (coturn), необязательно
-│  └─ 05-config.md               ← описание всех параметров конфигурации
+│  ├─ 05-config.md               ← описание всех параметров конфигурации
+│  └─ 06-multiparty-design.md    ← проект: трансляция на много зрителей с ретрансляцией
 ├─ server/                       ← сигнальный сервер (Node.js + ws, TypeScript); тот же код встроен в приложение
 │  ├─ config.json                ← порт и общий пароль (для запуска отдельным процессом)
 │  ├─ src/server.ts, src/crypto.ts  → dist/ (npm run build)

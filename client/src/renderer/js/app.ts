@@ -138,6 +138,10 @@ interface AppState {
   lastEncoderRestart: number;
   growthTimer: number;
   pathAnnounced: boolean;
+  /** Когда P2P-соединился с текущим собеседником — с этого момента идёт счёт времени звонка; null — звонка нет */
+  callStartedAt: number | null;
+  /** Интервал (1 с) обновления таймера звонка в шапке */
+  callTimer: number;
   hudOpen: boolean;
   /** Микрофон выключен кнопкой или горячей клавишей */
   micMuted: boolean;
@@ -207,6 +211,8 @@ const state: AppState = {
   lastEncoderRestart: 0,
   growthTimer: 0,
   pathAnnounced: false,
+  callStartedAt: null,
+  callTimer: 0,
   hudOpen: false,
   micMuted: false,
   deafened: false,
@@ -451,7 +457,10 @@ async function connect(event: Event): Promise<void> {
       const was = state.peer;
       state.peer = peer;
       // Подключились заново и увидели другого человека (или никого) — чужая аватарка не должна остаться
-      if (was && (peer?.name !== was.name || peer?.role !== was.role || peer?.ip !== was.ip)) forgetPeer(was);
+      if (was && (peer?.name !== was.name || peer?.role !== was.role || peer?.ip !== was.ip)) {
+        forgetPeer(was);
+        stopCallTimer(true); // звонок с прежним собеседником кончился — время нового считается с нуля
+      }
       if (state.peer) {
         if (!was) uiCue('join');
         onPeerPresent();
@@ -460,6 +469,7 @@ async function connect(event: Event): Promise<void> {
     });
     signaling.on('peer-joined', ({ peer }) => {
       forgetPeer(state.peer); // свою аватарку он предложит, когда откроются каналы
+      stopCallTimer(true); // пришёл новый собеседник на место прежнего — время звонка заново
       state.peer = peer;
       toast(`${peer.name} подключился`, 'ok');
       uiCue('join');
@@ -519,6 +529,7 @@ function onPeerLeft() {
   state.peer = null;
   state.peerPresence = null;
   state.peerHwDecode = null;
+  stopCallTimer(true);
   void closeSession();
   render();
 }
@@ -540,6 +551,7 @@ function teardown(): void {
   state.peer = null;
   state.peerPresence = null;
   state.peerHwDecode = null;
+  stopCallTimer(true);
   signaling?.close();
   // Встроенный сервер живёт, пока стример подключён
   if (state.hostedServer?.own) void window.duo.server.stop();
@@ -681,6 +693,7 @@ async function handleSignal(msg: Signal): Promise<void> {
       }
       case 'bye':
         toast('Собеседник завершил сеанс', 'warn');
+        stopCallTimer(true);
         void closeSession();
         break;
       default:
@@ -704,7 +717,45 @@ function onPeerState(session: PeerSession, pcState: RTCPeerConnectionState): voi
       if (stats?.path) toast(`Соединение: ${formatPath(stats.path)}`, stats.path.relay ? 'warn' : 'ok', 6000);
     }, 700);
   }
+  // Таймер звонка переживает пересоздание WebRTC-сессии: считается время с текущим собеседником, а не с одной сессией
+  if (pcState === 'connected') startCallTimer();
   render();
+}
+
+/** Время звонка: ЧЧ:ММ:СС, часы — только когда они есть */
+function formatCallDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function renderCallTimer(): void {
+  const el = $<HTMLElement>('#callTimer');
+  const startedAt = state.callStartedAt;
+  el.hidden = startedAt === null;
+  if (startedAt !== null) el.textContent = formatCallDuration(Date.now() - startedAt);
+}
+
+function startCallTimer(): void {
+  if (state.callStartedAt !== null) return;
+  state.callStartedAt = Date.now();
+  state.callTimer = window.setInterval(renderCallTimer, 1000);
+  console.log('[call] P2P-соединение установлено, счёт времени звонка начат');
+}
+
+/** @param summary записать в журнал, сколько длился звонок */
+function stopCallTimer(summary: boolean): void {
+  window.clearInterval(state.callTimer);
+  state.callTimer = 0;
+  const startedAt = state.callStartedAt;
+  state.callStartedAt = null;
+  if (summary && startedAt !== null) {
+    console.log(`[call] звонок завершён, длительность ${formatCallDuration(Date.now() - startedAt)}`);
+  }
 }
 
 function onRemoteTrack({ kind, stream, track }: PeerEvents['track']): void {
@@ -2023,6 +2074,7 @@ function render(): void {
   $('#peerMicOff').hidden = !presence || !['off', 'none'].includes(presence.mic);
   $('#peerMicOff').title = presence?.mic === 'none' ? 'У собеседника нет микрофона' : 'У собеседника выключен микрофон';
   $('#peerDeafened').hidden = !presence?.deafened;
+  renderCallTimer();
 
   // Сцена
   let message: { title: string; sub: string; spinner?: boolean } | null = null;
@@ -2217,6 +2269,8 @@ const FULLSCREEN_IDLE_MS = 2500;
  */
 function setupFullscreenIdle(): void {
   const controls = $('.controls');
+  // Во весь экран панель лежит поверх сцены: чат заканчивается над ней (styles.css, body.fs .chat)
+  new ResizeObserver(() => document.body.style.setProperty('--controls-h', `${controls.offsetHeight}px`)).observe(controls);
   let timer = 0;
   let hovering = false;
   const busy = () => hovering || document.querySelector('dialog[open]');
