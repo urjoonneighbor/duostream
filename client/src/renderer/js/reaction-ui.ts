@@ -197,17 +197,18 @@ export class ReactionLayer {
     this.sync = sync;
   }
 
-  spawn(key: string): void {
+  /** @param emojiText показать эмодзи вместо картинки реакции (встроенные звуки) */
+  spawn(key: string, emojiText: string | null = null): void {
     if (this.floats.length >= MAX_FLOATS) this.floats[0].remove();
     const el = document.createElement('div');
     el.className = 'rx-float';
     const duration = FLOAT_MIN_MS + Math.random() * (FLOAT_MAX_MS - FLOAT_MIN_MS);
     el.style.animationDuration = `${duration}ms`;
     let cleanup: (() => void) | null = null;
-    if (isBuiltinReaction(key)) {
+    if (emojiText || isBuiltinReaction(key)) {
       const emoji = document.createElement('span');
       emoji.className = `rx-float-emoji rx-emoji ${reactionAnimClass(key)}`;
-      emoji.textContent = key;
+      emoji.textContent = emojiText ?? key;
       el.append(emoji);
     } else {
       const media = this.sync.media(key);

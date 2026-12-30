@@ -141,7 +141,12 @@ export class ReactionSync extends Emitter<{ change: { key: string | null } }> {
   }
 
   get ownList(): ReactionInfo[] {
-    return [...this.infos.values()].filter((info) => info.own);
+    return [...this.infos.values()].filter((info) => info.own && !info.soundOnly);
+  }
+
+  /** Свои звуки звуковой панели: те же реакции, но с автоматической картинкой */
+  get ownSounds(): ReactionInfo[] {
+    return [...this.infos.values()].filter((info) => info.own && info.soundOnly);
   }
 
   info(key: string): ReactionInfo | null {

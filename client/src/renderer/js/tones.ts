@@ -37,7 +37,7 @@ export const playTestTone = (deviceId: string) =>
     [880, 0.3, 0.25],
   ]);
 
-export type Cue = 'on' | 'off' | 'deafen' | 'undeafen' | 'join' | 'leave' | 'streamStart' | 'streamEnd' | 'message';
+export type Cue = 'on' | 'off' | 'deafen' | 'undeafen' | 'join' | 'leave' | 'streamStart' | 'streamEnd' | 'message' | 'ask';
 
 const CUES: Record<Cue, Note[]> = {
   on: [
@@ -83,6 +83,13 @@ const CUES: Record<Cue, Note[]> = {
   message: [
     [988, 0, 0.08],
     [1319, 0.09, 0.12],
+  ],
+  // Просьба поменяться ролями: дважды одно и то же — нужен ответ
+  ask: [
+    [698, 0, 0.1],
+    [932, 0.11, 0.14],
+    [698, 0.4, 0.1],
+    [932, 0.51, 0.14],
   ],
 };
 

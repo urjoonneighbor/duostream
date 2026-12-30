@@ -30,6 +30,7 @@
     "denoiseModel": "dfn3",
     "denoiseLimitDb": 0,
     "voiceGate": true,
+    "keepLaughter": true,
     "echoCancellation": true,
     "autoGainControl": true,
     "voiceBitrateKbps": 64,
@@ -47,6 +48,8 @@
     "pushToTalk": null,
     "toggleDenoise": null,
     "toggleStream": null,
+    "snapshot": { "key": 45, "ctrl": true, "shift": true, "alt": false, "meta": false, "label": "Ctrl + Shift + X" },
+    "quietStream": { "key": 37, "ctrl": true, "shift": true, "alt": false, "meta": false, "label": "Ctrl + Shift + K" },
     "markGlitch": { "key": 34, "ctrl": true, "shift": true, "alt": false, "meta": false, "label": "Ctrl + Shift + G" }
   },
   "network": {

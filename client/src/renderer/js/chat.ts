@@ -30,9 +30,11 @@ const IMAGE_TYPES: Record<string, string> = {
 };
 
 import { Emitter } from './events.ts';
+import { parseSegment, type DrawSegment } from './draw.ts';
+import { builtinSound } from './sounds.ts';
 import { AvatarSync } from './avatar-sync.ts';
 import { ReactionSync } from './reaction-sync.ts';
-import { RateWindow, REACTIONS_PER_PERSON, isReactionKey } from './reactions.ts';
+import { RateWindow, REACTIONS_PER_PERSON, isCustomReactionKey, isReactionKey } from './reactions.ts';
 import type { PeerSession } from './peer.ts';
 import type { LinkPreview } from '../../shared/duo-api';
 
@@ -152,6 +154,7 @@ function previewType(name: string, size: number): string | null {
 }
 
 const STREAM_REACTIONS_PER_SECOND = 5;
+const SOUNDS_PER_SECOND = 3;
 const PEER_REACTIONS = 40; // реакций на сообщения за PEER_REACTIONS_MS; что не вошло при сбросе очереди, догонит reaction-state
 const PEER_REACTIONS_MS = 5000;
 const PEER_REACTION_STATES = 6; // сводок за PEER_REACTIONS_MS: честный собеседник шлёт одну на каждое открытие каналов
@@ -172,6 +175,12 @@ export interface ChatEvents {
    */
   reaction: { item: ChatItem; key: string; who: 'me' | 'peer'; on: boolean; silent: boolean };
   'stream-reaction': { key: string; who: 'me' | 'peer' };
+  /** Собеседник рисует поверх трансляции */
+  draw: DrawSegment;
+  /** Рисунок стёрли: id линии или null — весь */
+  'draw-erase': { id: number | null };
+  /** Звуковая панель: встроенный звук ('s:…') или hash своего */
+  sound: { key: string; who: 'me' | 'peer' };
 }
 
 export class Chat extends Emitter<ChatEvents> {
@@ -192,6 +201,9 @@ export class Chat extends Emitter<ChatEvents> {
   private readonly peerReactionRate = new RateWindow(PEER_REACTIONS, PEER_REACTIONS_MS);
   private readonly peerReactionStateRate = new RateWindow(PEER_REACTION_STATES, PEER_REACTIONS_MS);
   private readonly peerStreamRate = new RateWindow(STREAM_REACTIONS_PER_SECOND, 1000);
+  private readonly peerSoundRate = new RateWindow(SOUNDS_PER_SECOND, 1000);
+  private readonly ownSoundRate = new RateWindow(SOUNDS_PER_SECOND, 1000);
+  private readonly peerDrawRate = new RateWindow(100, 1000);
   private readonly ownStreamRate = new RateWindow(STREAM_REACTIONS_PER_SECOND, 1000);
 
   get connected(): boolean {
@@ -415,6 +427,20 @@ export class Chat extends Emitter<ChatEvents> {
       if (isReactionKey(record.key) && this.peerStreamRate.allow()) this.emit('stream-reaction', { key: record.key, who: 'peer' });
       return;
     }
+    if (record.t === 'draw') {
+      const segment = this.peerDrawRate.allow() ? parseSegment(record) : null;
+      if (segment) this.emit('draw', segment);
+      return;
+    }
+    if (record.t === 'draw-erase') {
+      if (record.id === null || Number.isSafeInteger(record.id)) this.emit('draw-erase', { id: record.id as number | null });
+      return;
+    }
+    if (record.t === 'sound-play') {
+      const { key } = record;
+      if ((builtinSound(key) || isCustomReactionKey(key)) && this.peerSoundRate.allow()) this.emit('sound', { key: key as string, who: 'peer' });
+      return;
+    }
     if (record.t === 'reaction-state') {
       this.onPeerReactionState(record.items);
       return;
@@ -549,6 +575,28 @@ export class Chat extends Emitter<ChatEvents> {
     this.reactions.announce(key);
     this.channels.chat.send(JSON.stringify({ t: 'reaction-stream', key }));
     this.emit('stream-reaction', { key, who: 'me' });
+    return true;
+  }
+
+  /** Кусок рисунка: устаревает за секунды, поэтому без связи не копится */
+  sendDrawErase(id: number | null): boolean {
+    if (!this.channels || this.channels.chat.readyState !== 'open') return false;
+    this.channels.chat.send(JSON.stringify({ t: 'draw-erase', id }));
+    return true;
+  }
+
+  /** Звук звуковой панели — у обоих. Устаревает сразу, поэтому без связи не копится */
+  sendSound(key: string): boolean {
+    if (!this.channels || this.channels.chat.readyState !== 'open' || !this.ownSoundRate.allow()) return false;
+    this.reactions.announce(key); // описание своего звука — раньше просьбы его сыграть
+    this.channels.chat.send(JSON.stringify({ t: 'sound-play', key }));
+    this.emit('sound', { key, who: 'me' });
+    return true;
+  }
+
+  sendDraw({ id, points, end, style }: DrawSegment): boolean {
+    if (!this.channels || this.channels.chat.readyState !== 'open') return false;
+    this.channels.chat.send(JSON.stringify({ t: 'draw', id, p: points, end, s: style }));
     return true;
   }
 

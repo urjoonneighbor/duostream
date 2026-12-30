@@ -15,6 +15,7 @@
 //                  повтор последнего, если источник не менялся 100 мс
 //   {"type":"stats","fps":…,"dropped":…,"copyMs":…}                       — раз в 2 с
 //   {"type":"idle"} / {"type":"active"} — картинка замерла (новых кадров от Windows нет IdleMs) / снова меняется
+//   {"type":"rect","x":…,"y":…,"w":…,"h":…} — где окно на экране, в пикселях (только --window; w = 0 — свёрнуто)
 //   {"type":"closed"} — источник закрыт;  {"type":"error","message":"…"} — фатальная ошибка
 // stdin:
 //   "gen G"        — Electron перешёл на кольцо G, старые хэндлы в его процессе можно закрыть
@@ -63,6 +64,8 @@ static unsafe class Program
     [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out FrameBounds value, int size);
+    [StructLayout(LayoutKind.Sequential)] record struct FrameBounds(int Left, int Top, int Right, int Bottom);
     [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
@@ -427,7 +430,19 @@ static unsafe class Program
             var watched = new IntPtr(long.Parse(watchedText, CultureInfo.InvariantCulture));
             new Thread(() =>
             {
-                while (IsWindow(watched)) Thread.Sleep(500);
+                // Заодно — где окно: поверх него показывается рисунок зрителя (src/main/draw-overlay.ts).
+                // DWMWA_EXTENDED_FRAME_BOUNDS — без тени, ровно то, что попадает в кадр
+                FrameBounds last = default;
+                var first = true;
+                while (IsWindow(watched))
+                {
+                    FrameBounds rect = default;
+                    if (!IsIconic(watched) && DwmGetWindowAttribute(watched, 9, out rect, 16) != 0) rect = default;
+                    if (first || rect != last)
+                        Emit($"{{\"type\":\"rect\",\"x\":{rect.Left},\"y\":{rect.Top},\"w\":{rect.Right - rect.Left},\"h\":{rect.Bottom - rect.Top}}}");
+                    (last, first) = (rect, false);
+                    Thread.Sleep(200);
+                }
                 Emit("{\"type\":\"closed\"}");
                 Shutdown(0);
             }) { IsBackground = true }.Start();

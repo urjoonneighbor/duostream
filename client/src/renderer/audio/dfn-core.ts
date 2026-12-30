@@ -117,6 +117,7 @@ export class DfnDenoiser {
  * и протяжные звуки Silero оценивает ниже речи, и с прежним 0,35 порог захлопывался посреди смеха.
  * Ниже 0,25 держать нельзя — тогда проходит шмыганье и скрип между фразами (scripts/test-denoiser.mts --noise=human).
  * Удерживать по тому, сколько звука оставил шумодав, тоже пробовали: громкое шмыганье он сохраняет так же, как смех.
+ * Смех, который Silero речью не считает, порог открывает отдельно — по исходному звуку (laugh-core.ts).
  */
 const OPEN_KEEP_DB = -20;
 const OPEN_PROB = 0.5;
@@ -129,8 +130,10 @@ export class VoiceGate {
   private readonly releaseStep: number;
   /** На сколько кадров выход порога отстаёт от входа process() */
   readonly lookaheadFrames: number;
-  private readonly delay: Float32Array[] = [];
+  private readonly delay: { samples: Float32Array; dry: Float32Array | null }[] = [];
   private gain = 0;
+  /** Доля исходного звука вместо очищенного: 1 — пока идёт смех */
+  private dryMix = 0;
   private holdLeft = 0;
   private energyIn = 0;
   private energyOut = 0;
@@ -145,6 +148,7 @@ export class VoiceGate {
 
   reset(): void {
     this.gain = 0;
+    this.dryMix = 0;
     this.holdLeft = 0;
     this.energyIn = 0;
     this.energyOut = 0;
@@ -184,15 +188,28 @@ export class VoiceGate {
   /**
    * Применяет порог на месте: решение по этому кадру (speech — в нём речь) — к звуку lookaheadFrames кадров
    * назад; в samples возвращается тот, более ранний кадр
+   * @param dry исходный звук того же момента, что и samples
+   * @param laugh идёт смех (laugh-core.ts): шумодав его стирает, поэтому пропускается исходный звук
    */
-  process(samples: Float32Array, speech: boolean): Float32Array {
+  process(samples: Float32Array, speech: boolean, dry: Float32Array | null = null, laugh = false): Float32Array {
     if (speech) this.holdLeft = this.holdFrames;
     else if (this.holdLeft > 0) this.holdLeft--;
+    let source = dry;
     if (this.lookaheadFrames > 0) {
-      this.delay.push(samples.slice());
+      this.delay.push({ samples: samples.slice(), dry: dry?.slice() ?? null });
       const earlier = this.delay.length > this.lookaheadFrames ? this.delay.shift()! : null;
-      if (earlier && earlier.length === samples.length) samples.set(earlier);
+      source = earlier?.dry ?? null;
+      if (earlier && earlier.samples.length === samples.length) samples.set(earlier.samples);
       else samples.fill(0); // первые кадры после сброса — тишина, пока не наберётся запас
+    }
+    // Переходы те же, что у порога: быстро — в начале смеха, плавно — в конце
+    const dryTarget = laugh && source ? 1 : 0;
+    if (source && (dryTarget || this.dryMix > 0)) {
+      for (let i = 0; i < samples.length; i++) {
+        if (this.dryMix < dryTarget) this.dryMix = Math.min(dryTarget, this.dryMix + this.attackStep);
+        else if (this.dryMix > dryTarget) this.dryMix = Math.max(dryTarget, this.dryMix - this.releaseStep);
+        samples[i] += this.dryMix * (source[i] - samples[i]);
+      }
     }
     const target = this.holdLeft > 0 ? 1 : 0;
     for (let i = 0; i < samples.length; i++) {

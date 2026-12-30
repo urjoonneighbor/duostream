@@ -127,12 +127,14 @@ export class StatsMonitor {
     let audioReceived = 0;
     let audioSamples = 0;
     let audioConcealed = 0;
+    // После смены ролей в отчёте может остаться поток прежнего направления — берём только своё
+    const sending = this.session.role === 'streamer';
     const streamTrackId = this.session.systemT?.receiver.track?.id;
     const concealedBy = { voice: [0, 0], stream: [0, 0] }; // [досочинено, всего]
     let streamStretched = 0;
     const fieldOf = (s: Stat, field: string) => delta(s, field) ?? 0;
     for (const s of byId.values()) {
-      if (s.type === 'outbound-rtp' && s.kind === 'video' && (s.framesEncoded ?? 0) > 0) {
+      if (sending && s.type === 'outbound-rtp' && s.kind === 'video' && (s.framesEncoded ?? 0) > 0) {
         const ri = [...byId.values()].find((r) => r.type === 'remote-inbound-rtp' && r.localId === s.id);
         const sent = delta(s, 'packetsSent');
         const lost = ri ? delta(ri, 'packetsLost') : null;
@@ -151,7 +153,7 @@ export class StatsMonitor {
           nack: s.nackCount ?? 0,
           pli: s.pliCount ?? 0,
         };
-      } else if (s.type === 'inbound-rtp' && s.kind === 'video' && (s.framesDecoded ?? 0) > 0) {
+      } else if (!sending && s.type === 'inbound-rtp' && s.kind === 'video' && (s.framesDecoded ?? 0) > 0) {
         const received = delta(s, 'packetsReceived');
         const lost = delta(s, 'packetsLost');
         const emitted = delta(s, 'jitterBufferEmittedCount');

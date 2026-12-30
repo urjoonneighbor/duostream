@@ -34,6 +34,7 @@ const api: DuoApi = {
   selectSource: (source, audio) => ipcRenderer.invoke('capture:select', { id: source.id, name: source.name, audio }),
   getAppInfo: () => ipcRenderer.invoke('app:info'),
   getPublicIp: () => ipcRenderer.invoke('net:public-ip'),
+  setWindowColors: (colors) => ipcRenderer.send('window:colors', colors),
   focusWindow: () => ipcRenderer.invoke('app:focus'),
   log: (level, text) => ipcRenderer.send('log:write', level, text),
   revealLog: () => ipcRenderer.invoke('log:reveal'),
@@ -58,12 +59,20 @@ const api: DuoApi = {
     pickSound: () => ipcRenderer.invoke('reactions:pick-sound'),
     cancelPick: () => ipcRenderer.invoke('reactions:cancel-pick'),
     create: (input) => ipcRenderer.invoke('reactions:create', input),
+    createSound: (input) => ipcRenderer.invoke('reactions:create-sound', input),
     remove: (id) => ipcRenderer.invoke('reactions:remove', id),
     read: (hash) => ipcRenderer.invoke('reactions:read', hash),
   },
   overlay: {
     update: (state) => ipcRenderer.send('overlay:update', state),
     onState: (cb) => subscribe('overlay:state', cb),
+  },
+  draw: {
+    setTarget: (sourceId) => ipcRenderer.send('draw:target', sourceId),
+    show: (segment) => ipcRenderer.send('draw:segment', segment),
+    erase: (id) => ipcRenderer.send('draw:erase', id),
+    onSegment: (cb) => subscribe('draw:segment', cb),
+    onErase: (cb) => subscribe('draw:erase', cb),
   },
   tray: {
     setUnread: (count, icon, overlay) => ipcRenderer.send('tray:unread', count, icon, overlay),

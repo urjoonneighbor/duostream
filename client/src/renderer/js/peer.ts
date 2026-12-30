@@ -1,12 +1,16 @@
 // WebRTC-сессия между стримером и зрителем.
 //
-// m-секции (их создаёт стример, offerer):
+// m-секции (их создаёт стример первого offer; при смене ролей порядок остаётся):
 //   0 — голос, Opus, sendrecv (микрофоны обоих с шумодавом)
 //   1 — видео экрана, sendonly (AV1/H264/VP9)
 //   2 — системный звук, Opus стерео, sendonly
 // Треки подставляются через replaceTrack, поэтому начало/остановка трансляции и смена
 // микрофона не требуют пересогласования. Пересогласование нужно только для смены кодека
 // и ICE restart; его всегда начинает стример, так что «гонки офферов» не бывает.
+//
+// Смена ролей (roles.ts) идёт в том же соединении: секции 1 и 2 меняют направление, новый offer присылает
+// новый стример. Голос, чат и передача файлов не прерываются. Если offer прежнего стримера остался без ответа,
+// у него он откатывается, когда приходит offer нового (setRemoteDescription делает это сам).
 import { mungeRemoteSdp, MLINE } from './sdp.ts';
 import { applyCodecPreferences } from './codecs.ts';
 import { Emitter } from './events.ts';
@@ -104,10 +108,16 @@ const describeCandidate = (c: CandidateInfo) => `${c.type} ${c.address}:${c.port
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 
 export class PeerSession extends Emitter<PeerEvents> {
-  readonly role: Role;
-  /** Хост сигнального сервера из адреса подключения (у зрителя это белый IP стримера) */
+  /** Кто мы сейчас: меняется при смене ролей (setRole) */
+  role: Role;
+  /** Хост сигнального сервера из адреса подключения (у подключившегося это белый IP того, кто держит сервер) */
   private readonly serverHost: string;
-  private forwardRange: PortRange | null = null; // диапазон проброшенных портов стримера (приходит в offer)
+  /**
+   * Сервер и проброшенные порты — у нас (место 'streamer', см. roles.ts). От роли не зависит:
+   * после смены ролей порты остаются открыты у того же человека.
+   */
+  private readonly hosting: boolean;
+  private forwardRange: PortRange | null = null; // проброшенные порты собеседника (приходят в offer или answer)
   private readonly forwardedRemote = new Set<string>();
   private readonly startedAt = performance.now();
   readonly diag: IceDiag = { localSent: 0, remote: new Map(), rejected: [], stunErrors: new Set(), events: [] };
@@ -128,6 +138,8 @@ export class PeerSession extends Emitter<PeerEvents> {
   private remoteDescriptionSet = false;
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private makingOffer = false;
+  /** Разбор последнего offer: новый стример ждёт его конца, прежде чем слать свой */
+  private handlingOffer: Promise<void> = Promise.resolve();
   private renegotiate: { iceRestart: boolean } | null = null; // отложенное пересогласование
   private iceRestarts = 0;
   closed = false;
@@ -159,6 +171,7 @@ export class PeerSession extends Emitter<PeerEvents> {
 
   constructor({
     role,
+    hosting,
     sid,
     cfg,
     send,
@@ -167,6 +180,7 @@ export class PeerSession extends Emitter<PeerEvents> {
     publicIp = null,
   }: {
     role: Role;
+    hosting: boolean;
     sid?: string;
     cfg: Config;
     send: (msg: Signal) => Promise<boolean>;
@@ -176,6 +190,7 @@ export class PeerSession extends Emitter<PeerEvents> {
   }) {
     super();
     this.role = role;
+    this.hosting = hosting;
     this.serverHost = serverHost;
     this.sid = sid ?? crypto.randomUUID();
     this.cfg = cfg;
@@ -241,29 +256,35 @@ export class PeerSession extends Emitter<PeerEvents> {
     this.makingOffer = true;
     try {
       const offer = await this.pc.createOffer({ iceRestart });
+      if (this.role !== 'streamer') return; // пока готовили offer, роли поменялись
       await this.pc.setLocalDescription(offer);
       this.logEvent(iceRestart ? 'ICE restart, offer отправлен' : 'offer отправлен');
-      const { min, max } = this.cfg.network.udpPortRange;
       await this.send({
         kind: 'offer',
         sdp: this.pc.localDescription!.sdp,
         codecOrder: this.codecOrder,
         live: Boolean(this.screenStream),
-        // Зрителю: эти порты проброшены на роутере — см. addForwardedRemote
-        forwardRange: min ? { min, max } : null,
+        forwardRange: this.ownForwardRange(),
       });
     } finally {
       this.makingOffer = false;
     }
   }
 
-  async handleAnswer(msg: { sdp: string }): Promise<void> {
+  /** Собеседнику: эти порты проброшены на нашем роутере — см. addForwardedRemote */
+  private ownForwardRange(): PortRange | null {
+    const { min, max } = this.cfg.network.udpPortRange;
+    return this.hosting && min ? { min, max } : null;
+  }
+
+  async handleAnswer(msg: { sdp: string; forwardRange?: PortRange | null }): Promise<void> {
     if (this.pc.signalingState !== 'have-local-offer') return;
+    if (msg.forwardRange) this.forwardRange = msg.forwardRange;
     const cfg =
       this.minBitrateFloorKbps === null
         ? this.cfg
         : { ...this.cfg, video: { ...this.cfg.video, minBitrateKbps: Math.min(this.cfg.video.minBitrateKbps, this.minBitrateFloorKbps) } };
-    await this.pc.setRemoteDescription({ type: 'answer', sdp: mungeRemoteSdp(msg.sdp, cfg, { sendsVideo: true }) });
+    await this.pc.setRemoteDescription({ type: 'answer', sdp: mungeRemoteSdp(msg.sdp, cfg, { sendsVideo: this.role === 'streamer' }) });
     this.logEvent('answer получен');
     this.remoteDescriptionSet = true;
     await this.flushCandidates();
@@ -316,9 +337,11 @@ export class PeerSession extends Emitter<PeerEvents> {
    * исходный размер, а захват Chromium уже уменьшен ограничениями getDisplayMedia).
    */
   async setScreen(stream: MediaStream | null, { scaleDownBy = 1 } = {}): Promise<void> {
+    if (stream && this.role !== 'streamer') return; // экран зрителя никогда не попадает в соединение
     this.screenStream = stream;
     this.scaleDownBy = scaleDownBy;
     await this.videoT?.sender.replaceTrack(stream?.getVideoTracks()[0] ?? null);
+    if (this.screenStream !== stream) return; // пока подставляли, трансляцию сменили или роли поменялись
     await this.systemT?.sender.replaceTrack(stream?.getAudioTracks()[0] ?? null);
     await this.applySenderParams();
   }
@@ -330,10 +353,52 @@ export class PeerSession extends Emitter<PeerEvents> {
     await this.negotiate();
   }
 
+  // ---------------- смена ролей ----------------
+
+  /**
+   * Новая роль в том же соединении. Прежний стример сразу перестаёт отдавать экран, не дожидаясь нового offer.
+   * Всё, что относилось к прежнему направлению видео (поиск кодека, ограничения), начинается заново.
+   */
+  setRole(role: Role): void {
+    if (this.role === role) return;
+    this.role = role;
+    this.logEvent(`роль: ${role === 'streamer' ? 'стример' : 'зритель'}`);
+    this.renegotiate = null;
+    this.triedCodecs.clear();
+    this.hwSearchDone = false;
+    this.bitrateCapKbps = null;
+    this.minBitrateFloorKbps = null;
+    this.degradationOverride = null;
+    this.screenStream = null;
+    for (const t of [this.videoT, this.systemT]) t?.sender.replaceTrack(null).catch(() => {});
+  }
+
+  /** Новый стример: разворачивает видео и звук трансляции на себя. Голос и каналы чата не трогаются. */
+  async takeOver(codecOrder: CodecName[]): Promise<void> {
+    await this.handlingOffer.catch(() => {}); // иначе он вернул бы секциям направление «приём»
+    if (this.closed || this.role !== 'streamer') return;
+    if (!this.videoT || !this.systemT) throw new Error('соединение ещё не согласовано');
+    this.codecOrder = codecOrder;
+    this.videoT.direction = 'sendonly';
+    this.systemT.direction = 'sendonly';
+    applyCodecPreferences(this.videoT, codecOrder);
+    await this.negotiate();
+  }
+
+  /** Собеседник принял нас стримером: видео согласовано в нашу сторону */
+  get sendsVideo(): boolean {
+    return this.videoT?.currentDirection === 'sendonly';
+  }
+
   // ---------------- зритель ----------------
 
-  async handleOffer(msg: OfferSignal): Promise<void> {
-    this.forwardRange = msg.forwardRange ?? null;
+  handleOffer(msg: OfferSignal): Promise<void> {
+    this.handlingOffer = this.acceptOffer(msg);
+    return this.handlingOffer;
+  }
+
+  private async acceptOffer(msg: OfferSignal): Promise<void> {
+    if (msg.forwardRange) this.forwardRange = msg.forwardRange;
     if (!this.chatChannel) this.openDataChannels();
     await this.pc.setRemoteDescription({ type: 'offer', sdp: mungeRemoteSdp(msg.sdp, this.cfg, { sendsVideo: false }) });
     this.logEvent('offer получен');
@@ -357,7 +422,7 @@ export class PeerSession extends Emitter<PeerEvents> {
 
     const answer = await this.pc.createAnswer();
     await this.pc.setLocalDescription(answer);
-    await this.send({ kind: 'answer', sdp: this.pc.localDescription!.sdp });
+    await this.send({ kind: 'answer', sdp: this.pc.localDescription!.sdp, forwardRange: this.ownForwardRange() });
     await this.applySenderParams();
     this.tuneReceivers();
   }
@@ -465,13 +530,13 @@ export class PeerSession extends Emitter<PeerEvents> {
       console.warn('[ice] кандидат отклонён:', init?.candidate, (err as Error).message);
       return;
     }
-    if (this.role === 'viewer' && info) await this.addForwardedRemote(info, init);
+    if (!this.hosting && info) await this.addForwardedRemote(info, init);
   }
 
   /**
-   * Зритель: белый IP стримера — это адрес, по которому мы подключились к сигнальному серверу
-   * (сервер работает на ПК стримера за тем же пробросом портов). Поэтому для каждого host-кандидата
-   * стримера из проброшенного диапазона добавляем «адрес сервера : тот же порт». Это работает,
+   * Подключившийся к чужому серверу: белый IP собеседника — это адрес, по которому мы подключились
+   * (сервер работает на его ПК за тем же пробросом портов). Поэтому для каждого host-кандидата
+   * собеседника из проброшенного диапазона добавляем «адрес сервера : тот же порт». Это работает,
    * даже если STUN стримера вернул чужой адрес (например, выход VPN) или не ответил вовсе.
    */
   private async addForwardedRemote(info: CandidateInfo, init: RTCIceCandidateInit): Promise<void> {
@@ -511,7 +576,7 @@ export class PeerSession extends Emitter<PeerEvents> {
     this.diag.localSent++;
     this.announced.add(`${candidate.address}:${candidate.port}:${candidate.usernameFragment}`);
     void this.send({ kind: 'candidate', candidate: candidate.toJSON() });
-    if (this.role === 'streamer') this.announceForwardedPorts(candidate);
+    if (this.hosting) this.announceForwardedPorts(candidate);
   }
 
   /**

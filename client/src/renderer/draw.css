@@ -1,0 +1,13 @@
+/* Рисунок зрителя поверх экрана стримера: прозрачное окно во весь показываемый экран или окно */
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
