@@ -132,6 +132,18 @@ export class ReactionSound {
     this.playBuffer(buffer, preview);
   }
 
+  /** Встроенный звук (sounds.ts): уже готовый буфер, те же громкость и пределы, что у реакций */
+  async playReady(job: Promise<AudioBuffer>, remote: boolean): Promise<void> {
+    if (!this.enabled || this.voices.size >= MAX_VOICES) return;
+    if (remote) {
+      const now = performance.now();
+      if (now - this.lastRemoteAt < REMOTE_INTERVAL_MS) return;
+      this.lastRemoteAt = now;
+    }
+    const buffer = await job;
+    if (this.enabled && this.voices.size < MAX_VOICES) this.playBuffer(buffer, false);
+  }
+
   private resume(): void {
     if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
   }

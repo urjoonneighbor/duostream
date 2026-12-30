@@ -4,6 +4,7 @@
 import * as ort from '../vendor/ort/ort.wasm.min.mjs';
 import { DtlnEngine, Denoiser48k, FRAME_48K } from './dtln-core.ts';
 import { DfnDenoiser, DFN_FRAME, VoiceGate } from './dfn-core.ts';
+import { LaughDetector } from './laugh-core.ts';
 import { SileroVad } from './vad-core.ts';
 import type { DenoiseModel } from '../../shared/config';
 import type { WorkerCommand, WorkerMessage } from './messages';
@@ -42,13 +43,16 @@ const MODELS: Record<DenoiseModel, () => Promise<Instance>> = {
 
 const loaded = new Map<DenoiseModel, Instance>(); // уже загруженные модели: переключение туда-обратно без повторной загрузки
 let engine: Engine | null = null;
-let options = { limitDb: 0, gate: true };
+let options = { limitDb: 0, gate: true, keepLaugh: true };
 const gate = new VoiceGate();
+/** Порог выключен: всегда открыт и ничего не задерживает, нужен только для смеха */
+const passGate = new VoiceGate({ lookaheadMs: 0 });
+const laughs = new LaughDetector();
 let loadToken = 0;
 let port: MessagePort | null = null;
 let busy = false;
 const queue: Float32Array[] = [];
-let stats = { frames: 0, totalMs: 0, maxMs: 0, dropped: 0, gateOpen: 0 };
+let stats = { frames: 0, totalMs: 0, maxMs: 0, dropped: 0, gateOpen: 0, laugh: 0 };
 
 const post = (msg: WorkerMessage) => self.postMessage(msg);
 
@@ -88,10 +92,16 @@ async function selectModel(requested: DenoiseModel): Promise<void> {
   if (token !== loadToken) return;
   instance.denoiser.reset();
   instance.vad?.reset();
-  gate.reset();
+  resetGates();
   engine = { model, ...instance };
   applyOptions();
   post({ type: 'ready', model, frame: instance.frame, vad: Boolean(instance.vad), warning });
+}
+
+function resetGates(): void {
+  gate.reset();
+  passGate.reset();
+  laughs.reset();
 }
 
 function applyOptions(): void {
@@ -112,7 +122,7 @@ function onWorkletMessage(event: MessageEvent<WorkletMessage>): void {
     queue.length = 0;
     engine?.denoiser.reset();
     engine?.vad?.reset();
-    gate.reset();
+    resetGates();
   }
 }
 
@@ -125,13 +135,20 @@ async function drain(): Promise<void> {
       const frame = queue.shift()!;
       const started = performance.now();
       const out = await denoiser.process(frame);
-      if (denoiser instanceof DfnDenoiser && options.gate) {
+      if (denoiser instanceof DfnDenoiser) {
+        // Без распознавателя речи смех от неё не отличить
+        const prob = vad && (options.gate || options.keepLaugh) ? await vad.push(frame) : 0;
+        const laugh = Boolean(vad) && options.keepLaugh && laughs.push(denoiser.alignedInput, prob);
+        const dry = laugh && prob < 0.5;
+        if (laugh) stats.laugh++;
         // Речь или нет — по входу: очищенный звук отстаёт на 30 мс, а порог применяется ещё позже (запас на
         // опоздание Silero). Сколько шумодав оставил — по входу и выходу одного момента
-        gate.observe(denoiser.alignedInput, denoiser.enhanced);
-        const speech = vad ? gate.speechByVad(await vad.push(frame)) : gate.speechByLsnr(denoiser.lsnr);
-        gate.process(out, speech);
-        if (gate.open) stats.gateOpen++;
+        if (options.gate) {
+          gate.observe(denoiser.alignedInput, denoiser.enhanced);
+          const speech = vad ? gate.speechByVad(prob) : gate.speechByLsnr(denoiser.lsnr);
+          gate.process(out, speech || laugh, denoiser.alignedInput, dry);
+          if (gate.open) stats.gateOpen++;
+        } else if (options.keepLaugh) passGate.process(out, true, denoiser.alignedInput, dry);
       }
       const ms = performance.now() - started;
       stats.frames++;
@@ -154,8 +171,9 @@ setInterval(() => {
     maxMs: stats.maxMs,
     dropped: stats.dropped,
     gateOpen: stats.gateOpen / stats.frames,
+    laugh: stats.laugh / stats.frames,
   });
-  stats = { frames: 0, totalMs: 0, maxMs: 0, dropped: 0, gateOpen: 0 };
+  stats = { frames: 0, totalMs: 0, maxMs: 0, dropped: 0, gateOpen: 0, laugh: 0 };
 }, 2000);
 
 self.onmessage = (event: MessageEvent<WorkerCommand>) => {
@@ -165,7 +183,7 @@ self.onmessage = (event: MessageEvent<WorkerCommand>) => {
     port.onmessage = onWorkletMessage;
   }
   if (msg?.type === 'init' || msg?.type === 'options') {
-    options = { limitDb: msg.limitDb ?? options.limitDb, gate: msg.gate ?? options.gate };
+    options = { limitDb: msg.limitDb ?? options.limitDb, gate: msg.gate ?? options.gate, keepLaugh: msg.keepLaugh ?? options.keepLaugh };
     applyOptions();
   }
   if (msg?.type === 'init' || msg?.type === 'model') {

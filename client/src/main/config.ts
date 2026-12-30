@@ -36,6 +36,7 @@ export const DEFAULTS: Readonly<Config> = Object.freeze<Config>({
     denoiseModel: 'dfn3',
     denoiseLimitDb: 0,
     voiceGate: true,
+    keepLaughter: true, // не глушить смех (src/renderer/audio/laugh-core.ts)
     echoCancellation: true,
     autoGainControl: true,
     voiceBitrateKbps: 64,
@@ -56,6 +57,10 @@ export const DEFAULTS: Readonly<Config> = Object.freeze<Config>({
     pushToTalk: null,
     toggleDenoise: null,
     toggleStream: null,
+    // Стоп-кадр трансляции в чат
+    snapshot: { key: 45, ctrl: true, shift: true, alt: false, meta: false, label: 'Ctrl + Shift + X' },
+    // Зритель: приглушить звук трансляции и вернуть обратно
+    quietStream: { key: 37, ctrl: true, shift: true, alt: false, meta: false, label: 'Ctrl + Shift + K' },
     // «Отметить глюк»: сохранить последние ~2 с кадров у обоих (src/renderer/js/frame-recorder.ts)
     markGlitch: { key: 34, ctrl: true, shift: true, alt: false, meta: false, label: 'Ctrl + Shift + G' },
   },
@@ -77,6 +82,8 @@ export const DEFAULTS: Readonly<Config> = Object.freeze<Config>({
   app: {
     autoUpdate: true, // проверять обновления на GitHub (src/main/updater.ts)
     overlay: { enabled: true, corner: 'top-left' }, // оверлей поверх игры (src/main/overlay.ts)
+    theme: 'duostream', // тема оформления (src/renderer/js/themes.ts)
+    drawing: true, // стример: показывать рисунок зрителя поверх своего экрана (src/main/draw-overlay.ts)
     // Отладка: запись последних кадров («Отметить глюк») и поиск кадров-выбросов у зрителя — на каждом кадре,
     // заметная нагрузка на видеокарту и ~300 МБ её памяти, поэтому по умолчанию выключено
     debugFrames: false,
@@ -203,6 +210,7 @@ export function sanitize(input: unknown): Config {
   a.noiseSuppression = bool(a.noiseSuppression, d.audio.noiseSuppression);
   a.denoiseModel = oneOf(a.denoiseModel, ['dfn3', 'dtln'], d.audio.denoiseModel);
   a.denoiseLimitDb = clampInt(a.denoiseLimitDb, 0, 100, d.audio.denoiseLimitDb);
+  a.keepLaughter = bool(a.keepLaughter, d.audio.keepLaughter);
   a.voiceGate = bool(a.voiceGate, d.audio.voiceGate);
   a.echoCancellation = bool(a.echoCancellation, d.audio.echoCancellation);
   a.autoGainControl = bool(a.autoGainControl, d.audio.autoGainControl);
@@ -242,6 +250,8 @@ export function sanitize(input: unknown): Config {
   c.playback.streamBufferMs = clampInt(c.playback.streamBufferMs, 0, 2000, d.playback.streamBufferMs);
   c.playback.voiceBufferMs = clampInt(c.playback.voiceBufferMs, 0, 500, d.playback.voiceBufferMs);
   c.app.autoUpdate = bool(c.app.autoUpdate, d.app.autoUpdate);
+  c.app.theme = /^[\w-]{1,64}$/.test(String(c.app.theme)) ? String(c.app.theme) : d.app.theme;
+  c.app.drawing = bool(c.app.drawing, d.app.drawing);
   c.app.debugFrames = bool(c.app.debugFrames, d.app.debugFrames);
   c.app.overlay = {
     enabled: bool(c.app.overlay.enabled, d.app.overlay.enabled),

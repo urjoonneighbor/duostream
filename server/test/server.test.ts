@@ -139,6 +139,44 @@ test('повторный вход с той же ролью вытесняет �
   }
 });
 
+test('смена ролей: сигналы идут в обе стороны, места не меняются, переподключение не вытесняет собеседника', async () => {
+  const { server, port } = await startServer();
+  const signal = (msg: object) => ({ type: 'signal', payload: JSON.stringify(msg), ts: 1, sig: 'ab'.repeat(32) });
+  try {
+    const host = await login(port, 'streamer');
+    await host.next(); // welcome
+    let guest = await login(port, 'viewer');
+    await guest.next(); // welcome
+    await host.next(); // peer-joined
+
+    // Просьба, согласие и offer от того, кто вошёл зрителем: from — место отправителя, по нему проверяется подпись
+    const request = signal({ kind: 'role-swap', op: 'request', id: 'a', swaps: 0 });
+    guest.send(request);
+    assert.deepEqual(await host.next(), { ...request, from: 'viewer' });
+    const agreed = signal({ kind: 'presence', roles: { id: 'h', pair: ['h', 'g'], swaps: 1 } });
+    host.send(agreed);
+    assert.deepEqual(await guest.next(), { ...agreed, from: 'streamer' });
+    const offer = signal({ kind: 'offer', sdp: 'v=0' });
+    guest.send(offer);
+    assert.deepEqual(await host.next(), { ...offer, from: 'viewer' });
+
+    // Обрыв сразу после смены: показывающий возвращается на своё место, держащий сервер остаётся подключён
+    guest.ws.close();
+    assert.deepEqual(await host.next(), { type: 'peer-left', role: 'viewer' });
+    guest = await login(port, 'viewer');
+    assert.deepEqual(await guest.next(), { type: 'welcome', role: 'viewer', peer: { role: 'streamer', name: 'streamer-name' } });
+    assert.equal((await host.next()).type, 'peer-joined');
+    host.send(agreed); // сверка счётчика смен после переподключения
+    assert.deepEqual(await guest.next(), { ...agreed, from: 'streamer' });
+    assert.equal(host.ws.readyState, WebSocket.OPEN);
+
+    guest.ws.close();
+    host.ws.close();
+  } finally {
+    await server.close();
+  }
+});
+
 test('сигнал без второго участника возвращает no-peer, без hello — not-authenticated', async () => {
   const { server, port } = await startServer();
   try {

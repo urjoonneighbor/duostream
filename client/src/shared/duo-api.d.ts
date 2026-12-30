@@ -69,6 +69,14 @@ export interface HotkeysStatus {
 }
 export type HotkeyRecordResult = { binding: HotkeyBinding } | { cleared: true } | null;
 
+/** Кусок линии зрителя (src/renderer/js/draw.ts): точки — доли кадра, x и y по очереди */
+export interface DrawSegmentData {
+  id: number;
+  points: number[];
+  end: boolean;
+  style?: { tool: string; color: number; width: number; keep: boolean };
+}
+
 /** Что видно в оверлее поверх игры (src/main/overlay.ts, src/renderer/overlay.html) */
 export interface OverlayState {
   active: boolean;
@@ -129,6 +137,8 @@ export interface CustomReaction {
   sound: ReactionSoundRef | null;
   /** Маленькая статичная картинка для списка и чипов (data:image/…) */
   thumb: string | null;
+  /** Звук звуковой панели (js/sound-ui.ts): картинка нарисована автоматически, среди реакций не показывается */
+  soundOnly?: boolean;
 }
 
 /** Файл, выбранный для новой реакции: ещё не сохранён, лежит в памяти главного процесса */
@@ -183,6 +193,8 @@ export interface DuoApi {
   getAppInfo(): Promise<AppInfo>;
   getPublicIp(): Promise<string | null>;
   focusWindow(): Promise<void>;
+  /** Цвета темы (#rrggbb) — фону окна и системным кнопкам в его заголовке */
+  setWindowColors(colors: { background: string; panel: string; text: string }): void;
   /** Журнал сеанса (src/main/logger.ts) */
   log(level: LogLevel, text: string): void;
   revealLog(): Promise<string | null>;
@@ -221,6 +233,8 @@ export interface DuoApi {
     pickSound(): Promise<Result<{ file: ReactionPickedFile | null }>>;
     cancelPick(): Promise<void>;
     create(input: ReactionCreate): Promise<Result<{ reaction: CustomReaction }>>;
+    /** Выбранный pickSound файл — в звуковую панель; picture — PNG с нарисованным значком */
+    createSound(input: { name: string; picture: Uint8Array }): Promise<Result<{ reaction: CustomReaction }>>;
     remove(id: string): Promise<Result<object>>;
     /** Файл реакции или звука по hash; null — нет такого или файл испорчен */
     read(hash: string): Promise<Uint8Array | null>;
@@ -231,6 +245,17 @@ export interface DuoApi {
     update(state: OverlayState): void;
     /** Окно оверлея: состояние от главного окна */
     onState(cb: (state: OverlayState) => void): void;
+  };
+  /** Рисунок зрителя поверх показываемого экрана или окна (src/main/draw-overlay.ts) */
+  draw: {
+    /** @param sourceId что показывается; null — ничего */
+    setTarget(sourceId: string | null): void;
+    show(segment: DrawSegmentData): void;
+    /** @param id какую линию стереть; null — все */
+    erase(id: number | null): void;
+    /** Для окна рисунка */
+    onSegment(cb: (segment: DrawSegmentData) => void): void;
+    onErase(cb: (id: number | null) => void): void;
   };
   tray: {
     /**

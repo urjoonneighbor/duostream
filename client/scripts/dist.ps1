@@ -3,7 +3,7 @@
 #  2. ставит Electron, если он ещё не скачан (scripts/ensure-electron.ps1);
 #  3. скачивает инструменты electron-builder (7-Zip, NSIS) через PowerShell с проверкой SHA-256 —
 #     загрузка из Node с GitHub на некоторых сетях обрывается (RequestError) — и кладёт их в build-tools/;
-#  4. запускает electron-builder. Результат — в dist/ (вместе с latest.yml для автообновления).
+#  4. берёт номер последнего релиза (Get-BuildVersion) и запускает electron-builder. Результат — в dist/ (вместе с latest.yml для автообновления).
 # Скрипт ничего не публикует: релиз на GitHub создаёт .github/workflows/release.yml.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -32,7 +32,25 @@ function Get-Tool($asset, $sevenZip) {
   return $dir
 }
 
+# Номер сборки. В package.json только major.minor, третье число ставит CI, поэтому локальная сборка выходила старее
+# любого релиза и сразу «обновлялась» до него, теряя свои изменения. Берём номер последнего релиза; package.json не меняем.
+function Get-BuildVersion {
+  $own = [version](Get-Content (Join-Path $root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+  if ($env:GITHUB_ACTIONS) { return "$own" } # номер уже выставил release.yml
+  $ErrorActionPreference = 'Continue' # git пишет в stderr и при успехе
+  $env:GIT_TERMINAL_PROMPT = '0'
+  $tags = @(git ls-remote --tags --refs origin 'v*' 2>$null)
+  if ($LASTEXITCODE -or -not $tags) {
+    Write-Host '[dist] GitHub не ответил — беру номер из локальных тегов'
+    $tags = @(git tag --list 'v*' 2>$null)
+  }
+  $released = $tags | Where-Object { $_ -match 'v(\d+\.\d+\.\d+)$' } | ForEach-Object { [version]$Matches[1] }
+  return "$(@($own) + @($released) | Sort-Object | Select-Object -Last 1)"
+}
+
 Set-Location $root
+$version = Get-BuildVersion
+Write-Host "[dist] версия $version"
 npm run build
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 node scripts/build-native.mts
@@ -46,5 +64,5 @@ $env:ELECTRON_BUILDER_NSIS_RESOURCES_DIR = Get-Tool $assets.nsisResources $seven
 
 # Публикацию electron-builder не доверяем: для установщика и portable он создаёт два публикатора,
 # и они одновременно создают один и тот же релиз — GitHub отвечает 422 обоим
-npx electron-builder --win nsis portable --publish never
+npx electron-builder --win nsis portable --publish never "-c.extraMetadata.version=$version"
 exit $LASTEXITCODE

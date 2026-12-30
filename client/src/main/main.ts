@@ -44,9 +44,10 @@ import { linkPreview } from './link-preview.ts';
 import { AvatarStore } from './avatar.ts';
 import { ReactionStore } from './reactions.ts';
 import { Overlay } from './overlay.ts';
+import { DrawOverlay } from './draw-overlay.ts';
 import { AppTray } from './tray.ts';
 import type { Config } from '../shared/config';
-import type { AppInfo, DesktopSource, GpuSummary, OverlayState } from '../shared/duo-api';
+import type { AppInfo, DesktopSource, DrawSegmentData, GpuSummary, OverlayState } from '../shared/duo-api';
 
 // main собран в app/main (tsc); рядом, в app/renderer, — собранные скрипты интерфейса
 const APP_ROOT = path.join(__dirname, '..', '..');
@@ -175,6 +176,8 @@ const avatars = new AvatarStore(() => path.join(app.getPath('userData'), 'avatar
 const reactions = new ReactionStore(() => path.join(app.getPath('userData'), 'reactions'));
 const tray = new AppTray({ icon: path.join(RENDERER_ROOT, 'img', 'icon-256.png'), onQuit: () => app.quit() });
 const overlay = new Overlay({ preload: path.join(__dirname, '..', 'preload', 'preload.js'), url: `${APP_ORIGIN}/overlay.html` });
+
+const drawOverlay = new DrawOverlay({ preload: path.join(__dirname, '..', 'preload', 'preload.js'), url: `${APP_ORIGIN}/draw.html` });
 
 /** Файл интерфейса по пути из app://local/…: собранный .js — из app/renderer, остальное — из src/renderer */
 function rendererFile(pathname: string): string | null {
@@ -339,6 +342,27 @@ function registerIpc() {
   });
 
   // Непрочитанные в чате — на значке в трее и на кнопке окна в панели задач (картинки рисует страница)
+  ipcMain.on('window:colors', (event, colors) => {
+    if (!isTrustedSender(event) || !mainWindow || mainWindow.isDestroyed()) return;
+    const { background, panel, text } = (colors ?? {}) as Record<string, unknown>;
+    const isColor = (v: unknown): v is string => /^#[0-9a-f]{6}$/i.test(String(v));
+    if (!isColor(background) || !isColor(panel) || !isColor(text)) return;
+    mainWindow.setBackgroundColor(background);
+    mainWindow.setTitleBarOverlay({ color: panel, symbolColor: text, height: TOPBAR_HEIGHT - 1 });
+  });
+
+  // Рисунок зрителя поверх экрана (src/main/draw-overlay.ts); содержимое кусков уже проверено в js/draw.ts
+  ipcMain.on('draw:target', (event, sourceId) => {
+    if (!isTrustedSender(event)) return;
+    void drawOverlay.setTarget(typeof sourceId === 'string' ? sourceId : null).catch((err: Error) => log.warn('main', `рисунок: ${err.message}`));
+  });
+  ipcMain.on('draw:erase', (event, id) => {
+    if (isTrustedSender(event)) drawOverlay.erase(Number.isSafeInteger(id) ? id : null);
+  });
+  ipcMain.on('draw:segment', (event, segment) => {
+    if (isTrustedSender(event) && segment && typeof segment === 'object') drawOverlay.draw(segment as DrawSegmentData);
+  });
+
   ipcMain.on('tray:unread', (event, count, icon, overlay) => {
     if (!isTrustedSender(event) || event.sender !== mainWindow?.webContents) return;
     const png = (data: unknown) => (data instanceof ArrayBuffer || data instanceof Uint8Array) && data.byteLength <= 65536 ? nativeImage.createFromBuffer(Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data)) : null;
@@ -454,6 +478,10 @@ function registerIpc() {
     if (!isTrustedSender(event)) throw new Error('forbidden');
     return reactions.create(input);
   });
+  ipcMain.handle('reactions:create-sound', (event, input) => {
+    if (!isTrustedSender(event)) throw new Error('forbidden');
+    return reactions.createSound(input);
+  });
   ipcMain.handle('reactions:remove', (event, id) => {
     if (!isTrustedSender(event)) throw new Error('forbidden');
     return reactions.remove(id);
@@ -535,7 +563,8 @@ function registerIpc() {
       fetchWindowIcons: true,
     });
     return sources
-      .filter((s) => s.id !== own)
+      // Оверлей и рисунок (overlay.html, draw.html) — прозрачные и от захвата закрыты: показать их нельзя
+      .filter((s) => s.id !== own && !/^DuoStream — (оверлей|рисунок)$/.test(s.name))
       .map((s) => ({
         id: s.id,
         name: s.name,
@@ -589,6 +618,7 @@ function registerIpc() {
         onEvent: (e) => {
           if (!webContents.isDestroyed()) webContents.send('native-capture:event', e);
         },
+        onWindowRect: (session, rect) => drawOverlay.setWindowRect(session, rect),
       });
       return { ok: true, ...result };
     } catch (err) {
@@ -733,6 +763,7 @@ function createWindow(): BrowserWindow {
   win.on('minimize', sendVisibility);
   win.on('restore', sendVisibility);
   overlay.attachMainWindow(win);
+  win.on('closed', () => drawOverlay.destroy());
   tray.attach(win);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {

@@ -24,7 +24,7 @@
         <span class="peer-state" id="peerDeafened" title="У собеседника выключен звук — он вас не слышит" hidden><i data-icon="headphonesOff"></i></span>
         <span class="call-timer" id="callTimer" title="Время звонка" hidden></span>
       </div>
-      <button class="ghost" id="btnDisconnect" title="Отключиться от собеседника" hidden><i data-icon="leave"></i><span>Отключиться</span></button>
+      <button class="ghost" id="btnDisconnect" title="Отключиться от собеседника" hidden><i data-icon="leave"></i><span class="visually-hidden">Отключиться</span></button>
       <button class="icon-btn" id="btnSettings" title="Настройки" data-icon="settings"></button>
     </header>
 
@@ -82,6 +82,10 @@
         </div>
       </div>
 
+      <!-- Рисунок зрителя поверх видео (js/draw.ts); мышь ловит, только когда рисование включено -->
+      <canvas class="draw-layer" id="drawLayer"></canvas>
+      <div class="draw-toolbar" id="drawToolbar" role="toolbar" aria-label="Рисование" hidden></div>
+
       <!-- Всплывающие реакции: поверх видео, клики проходят сквозь слой -->
       <div class="reaction-layer" id="reactionLayer" aria-hidden="true"></div>
 
@@ -118,7 +122,6 @@
     <footer class="controls">
       <!-- Слева — свой голос и звук собеседника -->
       <div class="group">
-        <button class="avatar-btn" id="btnSelfAvatar" title="Своя аватарка — открыть настройки"><span class="avatar" id="selfAvatar"></span></button>
         <button class="toggle" id="btnMic" title="Микрофон (Ctrl+M)" disabled>
           <i data-icon="mic"></i>
           <span class="meter"><i id="micLevel"></i></span>
@@ -126,16 +129,16 @@
         <button class="toggle icon-btn" id="btnDeafen" title="Звук собеседника">
           <i data-icon="headphones"></i>
         </button>
-        <button class="toggle icon-btn" id="btnDenoise" title="Шумоподавление (DeepFilterNet3 / DTLN, ONNX Runtime)" disabled>
-          <i data-icon="wave"></i><span id="denoiseText" class="visually-hidden">Шумодав</span>
-        </button>
         <div class="popover-anchor">
-          <button id="btnVolume" title="Громкость" aria-expanded="false">
+          <button id="btnVolume" title="Громкость и шумодав" aria-expanded="false">
             <i data-icon="volume"></i>
             <span class="meter" title="Уровень голоса собеседника, который до нас доходит"><i id="voiceLevel"></i></span>
           </button>
           <div class="popover" id="volumePanel" hidden>
-            <h3>Громкость</h3>
+            <h3>Звук</h3>
+            <button class="toggle" id="btnDenoise" title="Шумоподавление (DeepFilterNet3 / DTLN, ONNX Runtime)" disabled>
+              <i data-icon="wave"></i><span id="denoiseText">Шумодав</span>
+            </button>
             <label class="volume" title="Громкость собеседника">
               <span>Голос собеседника</span>
               <input type="range" id="voiceVolume" min="0" max="300" step="5" value="100" />
@@ -144,6 +147,7 @@
               <span>Звук трансляции</span>
               <input type="range" id="streamVolume" min="0" max="200" step="5" value="80" />
             </label>
+            <button type="button" class="switch" id="btnQuietStream" title="Звук трансляции тише, голос собеседника — как был. Есть и горячая клавиша: «Настройки» → «Клавиши»" aria-pressed="false" hidden>Приглушить трансляцию</button>
             <label class="volume" id="streamSendWrap" title="Звук трансляции для зрителя" hidden>
               <span>Звук трансляции для зрителя</span>
               <input type="range" id="streamSendVolume" min="0" max="200" step="5" value="100" />
@@ -152,21 +156,32 @@
         </div>
       </div>
 
-      <!-- В центре — трансляция (у стримера) -->
+      <!-- В центре — трансляция (у стримера) и смена ролей -->
       <div class="group center">
         <div class="popover-anchor">
-          <button id="btnReact" title="Реакция на трансляцию — всплывёт у обоих" aria-expanded="false" hidden>
-            <i data-icon="smile"></i><span>Реакция</span>
+          <button class="icon-btn" id="btnSounds" title="Звуки — слышат оба" aria-expanded="false" data-icon="music" hidden></button>
+          <div class="popover center sound-panel" id="soundPanel" hidden></div>
+        </div>
+        <div class="popover-anchor">
+          <button class="icon-btn" id="btnReact" title="Реакция на трансляцию — всплывёт у обоих" aria-expanded="false" hidden>
+            <i data-icon="smile"></i><span class="visually-hidden">Реакция</span>
           </button>
           <div class="popover center reaction-panel" id="reactionPanel" hidden></div>
         </div>
-        <button id="btnSwitchSource" title="Выбрать другое окно или экран — трансляция не прерывается" hidden>
-          <i data-icon="swap"></i><span>Источник</span>
-        </button>
+        <button class="switch icon-btn" id="btnDraw" title="Рисовать поверх трансляции — стример увидит линии на своём экране. Esc — закончить" aria-pressed="false" data-icon="pencil" hidden></button>
+        <button id="btnSwapRoles" hidden><i data-icon="roles"></i><span>Показать свой экран</span></button>
+        <button class="primary" id="btnStream" hidden><i data-icon="screen"></i><span>Начать стрим</span></button>
+        <!-- Всё, что нужно не каждую минуту. Во время трансляции сюда же уходит смена ролей (render в app.ts) -->
         <div class="popover-anchor">
-          <button id="btnStreamQuality" title="Разрешение, частота кадров и битрейт — меняются без остановки трансляции" aria-expanded="false" hidden>
-            <i data-icon="sliders"></i><span id="streamQualityText">Качество</span>
-          </button>
+          <button class="icon-btn" id="btnMore" title="Ещё" aria-expanded="false" data-icon="more" hidden></button>
+          <div class="popover center menu" id="morePanel" hidden>
+            <button id="btnSwitchSource" title="Выбрать другое окно или экран — трансляция не прерывается" hidden><i data-icon="swap"></i><span>Сменить источник</span></button>
+            <button id="btnStreamQuality" title="Разрешение, частота кадров и битрейт — меняются без остановки трансляции" aria-expanded="false" hidden><i data-icon="sliders"></i><span id="streamQualityText">Качество</span></button>
+            <button id="btnSnapshot" title="Текущий кадр трансляции — картинкой в чат" hidden><i data-icon="camera"></i><span>Стоп-кадр в чат</span></button>
+            <button class="switch" id="btnPip" title="Трансляция в маленьком окошке поверх остальных" aria-pressed="false" hidden><i data-icon="pip"></i><span>Окно в окне</span></button>
+            <button id="btnEraseDrawing" title="Убрать с экрана то, что нарисовал зритель" hidden><i data-icon="trash"></i><span>Стереть рисунок</span></button>
+            <button id="btnMarkGlitch" title="Последние 2 с кадров сохранятся у обоих рядом с журналом (Ctrl + Shift + G)" hidden><i data-icon="flag"></i><span>Отметить глюк</span></button>
+          </div>
           <div class="popover center" id="streamQualityPanel" hidden>
             <h3>Качество трансляции</h3>
             <label class="field">
@@ -202,7 +217,6 @@
             <p class="hint">Применяется сразу, трансляция не прерывается. Остальное — в настройках.</p>
           </div>
         </div>
-        <button class="primary" id="btnStream" hidden><i data-icon="screen"></i><span>Начать стрим</span></button>
       </div>
 
       <!-- Справа — чат, связь, вид -->
@@ -213,7 +227,6 @@
         <button class="quality" id="btnQuality" data-quality="unknown" title="Качество соединения — щелчок покажет подробности">
           <span class="bars"><i></i><i></i><i></i></span><span id="qualityText">Нет соединения</span>
         </button>
-        <button class="icon-btn" id="btnMarkGlitch" title="Отметить глюк картинки (Ctrl + Shift + G): последние 2 с кадров сохранятся у обоих рядом с журналом" data-icon="flag" hidden></button>
         <button class="icon-btn" id="btnFullscreen" title="Во весь экран (двойной клик по видео)" data-icon="fullscreen"></button>
       </div>
     </footer>
@@ -255,7 +268,7 @@
             <button type="button" data-tab="audio">Звук</button>
             <button type="button" data-tab="network">Сеть</button>
             <button type="button" data-tab="keys">Клавиши</button>
-            <button type="button" data-tab="profile">Аватарка</button>
+            <button type="button" data-tab="profile">Вид</button>
             <button type="button" data-tab="reactions">Реакции</button>
             <button type="button" data-tab="diag">Диагностика</button>
           </div>
@@ -296,6 +309,10 @@
             Минимум почти равен максимуму: когда сеть не успевает, битрейт не может снизиться — видео подлагивает.
             Обычно минимум ставят в 3–4 раза ниже максимума.
           </p>
+          <label class="check"><input type="checkbox" id="sPreview" /><span>Показывать предпросмотр своей трансляции</span></label>
+          <details>
+            <summary>Дополнительно</summary>
+            <div>
           <div class="row">
             <label class="field">
               <span>Кодеки по приоритету</span>
@@ -332,7 +349,6 @@
             </label>
           </div>
           <label class="check"><input type="checkbox" id="sPreferHw" /><span>Аппаратный энкодер в приоритете (автопереключение кодека, если кодирование ушло на CPU)</span></label>
-          <label class="check"><input type="checkbox" id="sPreview" /><span>Показывать предпросмотр своей трансляции</span></label>
           <div class="row">
             <label class="field" title="Если у зрителя картинка мигает или идёт пятнами только на экране, а в отметке глюка кадры целые, — виноват путь вывода через видеокарту: попробуйте другой. Действует после перезапуска, у стримера не действует.">
               <span>Вывод видео у зрителя (после перезапуска)</span>
@@ -344,6 +360,8 @@
               </select>
             </label>
           </div>
+            </div>
+          </details>
         </section>
 
         <section data-panel="audio" hidden>
@@ -358,37 +376,6 @@
             </div>
           </div>
           <label class="check"><input type="checkbox" id="sDenoise" /><span>Шумоподавление (нейросеть на ONNX Runtime, локально)</span></label>
-          <div class="row">
-            <label class="field">
-              <span>Модель шумодава</span>
-              <select id="sDenoiseModel">
-                <option value="dfn3">DeepFilterNet3 — полный диапазон 48 кГц, как Krisp</option>
-                <option value="dtln">DTLN — лёгкая, 16 кГц (голос глуше)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>Сила подавления (DeepFilterNet3)</span>
-              <select id="sDenoiseLimit">
-                <option value="0">Максимальная</option>
-                <option value="30">Сильная — фон тише на 30 дБ</option>
-                <option value="20">Средняя — на 20 дБ</option>
-                <option value="12">Мягкая — на 12 дБ, звучит естественнее</option>
-              </select>
-            </label>
-          </div>
-          <label class="check"><input type="checkbox" id="sVoiceGate" /><span>Тишина в паузах: глушить микрофон, пока вы молчите (голосовой порог, DeepFilterNet3)</span></label>
-          <label class="check"><input type="checkbox" id="sEcho" /><span>Эхоподавление — убирает из микрофона звук собеседника, который слышен из ваших наушников или колонок. Выключайте только в закрытых наушниках: из открытых (накладных, «капель» на громкости) звук попадает в микрофон, и собеседник слышит сам себя</span></label>
-          <label class="check"><input type="checkbox" id="sAgc" /><span>Автоматическая регулировка громкости микрофона</span></label>
-          <div class="row">
-            <label class="field">
-              <span>Битрейт голоса (Opus), кбит/с</span>
-              <input id="sVoiceBitrate" type="number" min="16" max="256" step="8" />
-            </label>
-            <label class="field">
-              <span>Битрейт системного звука, кбит/с</span>
-              <input id="sSystemBitrate" type="number" min="32" max="510" step="16" />
-            </label>
-          </div>
           <label class="check"><input type="checkbox" id="sSystemAudio" /><span>Стример: по умолчанию передавать системный звук</span></label>
           <label class="check"><input type="checkbox" id="sUiSounds" /><span>Звуки событий: собеседник подключился или вышел, трансляция началась или закончилась</span></label>
           <label class="check"><input type="checkbox" id="sChatSound" /><span>Звук сообщения в чате: новое сообщение, файл или картинка от собеседника (при потоке сообщений — не чаще раза в 10 секунд)</span></label>
@@ -408,9 +395,58 @@
             Не слышно собеседника? Нажмите «Проверить»: если сигнала нет, выберите устройство, к которому
             подключены наушники или колонки. Индикатор у ползунка «Голос» внизу окна показывает, доходит ли его звук.
           </p>
+          <details>
+            <summary>Дополнительно</summary>
+            <div>
+          <div class="row">
+            <label class="field">
+              <span>Модель шумодава</span>
+              <select id="sDenoiseModel">
+                <option value="dfn3">DeepFilterNet3 — полный диапазон 48 кГц, как Krisp</option>
+                <option value="dtln">DTLN — лёгкая, 16 кГц (голос глуше)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Сила подавления (DeepFilterNet3)</span>
+              <select id="sDenoiseLimit">
+                <option value="0">Максимальная</option>
+                <option value="30">Сильная — фон тише на 30 дБ</option>
+                <option value="20">Средняя — на 20 дБ</option>
+                <option value="12">Мягкая — на 12 дБ, звучит естественнее</option>
+              </select>
+            </label>
+          </div>
+          <label class="check"><input type="checkbox" id="sKeepLaughter" /><span>Не глушить смех: на время громкого смеха шумодав пропускает исходный звук (DeepFilterNet3)</span></label>
+          <label class="check"><input type="checkbox" id="sVoiceGate" /><span>Тишина в паузах: глушить микрофон, пока вы молчите (голосовой порог, DeepFilterNet3)</span></label>
+          <label class="check"><input type="checkbox" id="sEcho" /><span>Эхоподавление — убирает из микрофона звук собеседника, который слышен из ваших наушников или колонок. Выключайте только в закрытых наушниках: из открытых (накладных, «капель» на громкости) звук попадает в микрофон, и собеседник слышит сам себя</span></label>
+          <label class="check"><input type="checkbox" id="sAgc" /><span>Автоматическая регулировка громкости микрофона</span></label>
+          <div class="row">
+            <label class="field">
+              <span>Битрейт голоса (Opus), кбит/с</span>
+              <input id="sVoiceBitrate" type="number" min="16" max="256" step="8" />
+            </label>
+            <label class="field">
+              <span>Битрейт системного звука, кбит/с</span>
+              <input id="sSystemBitrate" type="number" min="32" max="510" step="16" />
+            </label>
+          </div>
+            </div>
+          </details>
         </section>
 
         <section data-panel="network" hidden>
+          <label class="check"><input type="checkbox" id="sAutoUpdate" /><span>Проверять обновления на GitHub (установленная версия обновляется при выходе, portable — сообщает о новой версии)</span></label>
+          <label class="check"><input type="checkbox" id="sUpnp" /><span>Стример: открывать порты на роутере автоматически (UPnP), пока идёт сеанс — ручной проброс не нужен</span></label>
+          <div class="field">
+            <label for="sAllowedIps">Стример: пускать на сервер только эти IP (через пробел или с новой строки; подсеть — 203.0.113.0/24; пусто — всех)</label>
+            <textarea id="sAllowedIps" rows="2" spellcheck="false" placeholder="203.0.113.7"></textarea>
+            <div class="with-button" id="allowViewerRow" hidden>
+              <span class="hint" id="allowViewerText"></span>
+              <button type="button" id="btnAllowViewer">Добавить</button>
+            </div>
+          <details>
+            <summary>Дополнительно</summary>
+            <div>
           <label class="field">
             <span>STUN-серверы (по одному в строке)</span>
             <textarea id="sStun" rows="3" spellcheck="false"></textarea>
@@ -419,19 +455,11 @@
             <label class="field"><span>Диапазон UDP-портов WebRTC: от</span><input id="sPortMin" type="number" min="0" max="65535" /></label>
             <label class="field"><span>до</span><input id="sPortMax" type="number" min="0" max="65535" /></label>
           </div>
-          <div class="field">
-            <label for="sAllowedIps">Стример: пускать на сервер только эти IP (через пробел или с новой строки; подсеть — 203.0.113.0/24; пусто — всех)</label>
-            <textarea id="sAllowedIps" rows="2" spellcheck="false" placeholder="203.0.113.7"></textarea>
-            <div class="with-button" id="allowViewerRow" hidden>
-              <span class="hint" id="allowViewerText"></span>
-              <button type="button" id="btnAllowViewer">Добавить</button>
-            </div>
             <p class="hint">
               С остальных адресов соединение рвётся сразу, сервер им ничего не отвечает. Если IP зрителя меняется
               (динамический у провайдера), добавьте подсеть или оставьте поле пустым — вход всё равно по паролю.
             </p>
           </div>
-          <label class="check"><input type="checkbox" id="sUpnp" /><span>Стример: открывать порты на роутере автоматически (UPnP), пока идёт сеанс — ручной проброс не нужен</span></label>
           <label class="field">
             <span>Белый IP стримера (необязательно — определяется автоматически)</span>
             <input id="sPublicIp" placeholder="203.0.113.10" spellcheck="false" />
@@ -455,7 +483,8 @@
           </label>
           <p class="hint">Сетевые настройки применяются при следующем подключении.</p>
           <label class="check"><input type="checkbox" id="sDebugFrames" /><span>Отладка: кадры для поиска глюков картинки — кнопка «Отметить глюк» и поиск кадров-выбросов у зрителя (нагружает видеокарту, включайте только для разбора)</span></label>
-          <label class="check"><input type="checkbox" id="sAutoUpdate" /><span>Проверять обновления на GitHub (установленная версия обновляется при выходе, portable — сообщает о новой версии)</span></label>
+            </div>
+          </details>
         </section>
 
         <section data-panel="keys" hidden>
@@ -470,6 +499,7 @@
             <span>Рация: выключать микрофон через, мс после отпускания (чтобы не обрезать конец слова)</span>
             <input id="sPttRelease" type="number" min="0" max="2000" step="50" />
           </label>
+          <label class="check"><input type="checkbox" id="sDrawing" /><span>Показывать рисунок зрителя поверх моего экрана (в трансляцию не попадает; линии сами исчезают)</span></label>
           <div class="row">
             <label class="check"><input type="checkbox" id="sOverlay" /><span>Оверлей поверх игры: микрофон, кто говорит, стрим, сообщения чата (виден, пока окно DuoStream неактивно; в трансляцию не попадает)</span></label>
             <label class="field">
@@ -505,10 +535,22 @@
               <p class="hint error" id="sAvatarError" hidden></p>
             </div>
           </div>
+          <div class="theme-head">
+            <h3>Тема</h3>
+            <input id="sThemeSearch" placeholder="Найти тему…" spellcheck="false" aria-label="Найти тему" />
+            <select id="sThemeKind" aria-label="Какие темы показать">
+              <option value="all">Все</option>
+              <option value="dark">Тёмные</option>
+              <option value="light">Светлые</option>
+            </select>
+          </div>
+          <div class="theme-list" id="sThemeList"></div>
+          <p class="hint" id="sThemeEmpty" hidden>Таких тем нет.</p>
+          <p class="hint">Применяется сразу. Темы — из открытого набора Tinted Theming (base16).</p>
         </section>
 
         <section data-panel="reactions" hidden>
-          <label class="check"><input type="checkbox" id="sReactionSounds" /><span>Звук реакций (применяется сразу, в трансляцию не попадает)</span></label>
+          <label class="check"><input type="checkbox" id="sReactionSounds" /><span>Звук реакций и звуковой панели (применяется сразу, в трансляцию не попадает)</span></label>
           <label class="volume">
             <span>Громкость реакций</span>
             <input type="range" id="sReactionVolume" min="0" max="100" step="5" />

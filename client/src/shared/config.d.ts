@@ -9,7 +9,7 @@ export type CaptureEngine = 'auto' | 'chromium';
 export type Renderer = 'd3d11' | 'opengl' | 'vulkan' | 'software';
 export type DenoiseModel = 'dfn3' | 'dtln';
 export type OverlayCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
-export type HotkeyAction = 'toggleMute' | 'toggleDeafen' | 'pushToTalk' | 'toggleDenoise' | 'toggleStream' | 'markGlitch';
+export type HotkeyAction = 'toggleMute' | 'toggleDeafen' | 'pushToTalk' | 'toggleDenoise' | 'toggleStream' | 'snapshot' | 'quietStream' | 'markGlitch';
 
 /** Клавиша (код uiohook) или кнопка мыши (3–8) с модификаторами */
 export interface HotkeyBinding {
@@ -60,6 +60,7 @@ export interface Config {
     denoiseModel: DenoiseModel;
     denoiseLimitDb: number;
     voiceGate: boolean;
+    keepLaughter: boolean;
     echoCancellation: boolean;
     autoGainControl: boolean;
     voiceBitrateKbps: number;
@@ -95,6 +96,9 @@ export interface Config {
     autoUpdate: boolean;
     overlay: { enabled: boolean; corner: OverlayCorner };
     /** запись кадров для «Отметить глюк» и поиск кадров-выбросов (отладка, нагружает видеокарту) */
+    /** Тема оформления: 'duostream' или id из src/renderer/themes/base16.json */
+    theme: string;
+    drawing: boolean;
     debugFrames: boolean;
   };
 }

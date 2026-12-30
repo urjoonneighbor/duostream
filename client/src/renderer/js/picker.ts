@@ -7,7 +7,15 @@ export interface SourcePick {
   audio: boolean;
 }
 
+let cancelOpen: (() => void) | null = null;
+
+/** Закрывает окно выбора без выбора: показывать больше не нам (смена ролей, отключение) */
+export function closeSourcePicker(): void {
+  cancelOpen?.();
+}
+
 export function openSourcePicker({ captureAudio, info }: { captureAudio: boolean; info: string }): Promise<SourcePick | null> {
+  closeSourcePicker(); // второе окно выбора поверх первого не открыть
   const dialog = $<HTMLDialogElement>('#pickerDialog');
   const grid = $('#pickerGrid');
   const audioBox = $<HTMLInputElement>('#pickerAudio');
@@ -23,6 +31,7 @@ export function openSourcePicker({ captureAudio, info }: { captureAudio: boolean
   return new Promise((resolve) => {
     const finish = (source: DesktopSource | null) => {
       listeners.abort();
+      cancelOpen = null;
       if (dialog.open) dialog.close();
       resolve(source ? { source, audio: audioBox.checked } : null);
     };
@@ -93,6 +102,7 @@ export function openSourcePicker({ captureAudio, info }: { captureAudio: boolean
       finish(null);
     });
 
+    cancelOpen = () => finish(null);
     dialog.showModal();
     void load();
   });

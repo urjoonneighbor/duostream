@@ -24,6 +24,7 @@ type HelperMessage =
   | { type: 'ready'; gen: number; width: number; height: number; handles: string[]; adapter: string }
   | { type: 'frame'; gen: number; i: number; ts: number; w: number; h: number }
   | { type: 'stats'; fps: number; dropped: number; copyMs: number }
+  | { type: 'rect'; x: number; y: number; w: number; h: number }
   | { type: 'closed' }
   | { type: 'idle' }
   | { type: 'active' }
@@ -98,11 +99,14 @@ export class NativeCapture {
     fps,
     webContents,
     onEvent,
+    onWindowRect,
   }: {
     sourceId: string;
     fps: number;
     webContents: WebContents;
     onEvent: (e: NativeCaptureEvent) => void;
+    /** Положение транслируемого окна в физических пикселях; null — свёрнуто */
+    onWindowRect: (session: number, rect: Electron.Rectangle | null) => void;
   }): Promise<{ session: number; width: number; height: number; adapter: string }> {
     const status = this.status();
     if (!status.available) throw new Error(status.reason);
@@ -227,6 +231,9 @@ export class NativeCapture {
               deliverMaxMs: deliver.maxMs,
             });
             deliver = { count: 0, totalMs: 0, maxMs: 0 };
+            break;
+          case 'rect':
+            onWindowRect(session, msg.w > 0 && msg.h > 0 ? { x: msg.x, y: msg.y, width: msg.w, height: msg.h } : null);
             break;
           case 'idle':
           case 'active':

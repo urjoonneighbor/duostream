@@ -22,7 +22,7 @@ export class MicPipeline extends EventTarget {
   /** Голосовой порог по Silero VAD (а не по оценке SNR модели) */
   vad = false;
   deviceLabel = '';
-  perf = { avgMs: 0, maxMs: 0, dropped: 0, underruns: 0, gateOpen: 0 };
+  perf = { avgMs: 0, maxMs: 0, dropped: 0, underruns: 0, gateOpen: 0, laugh: 0 };
   private cfg!: AudioConfig;
   private node: AudioWorkletNode | null = null;
   private analyser: AnalyserNode | null = null;
@@ -82,6 +82,7 @@ export class MicPipeline extends EventTarget {
           maxMs: msg.maxMs,
           dropped: this.perf.dropped + msg.dropped,
           gateOpen: msg.gateOpen,
+          laugh: msg.laugh,
         });
       }
     };
@@ -90,8 +91,8 @@ export class MicPipeline extends EventTarget {
       this.denoiseError = event.message || 'не удалось запустить воркер';
       this.applyDenoise();
     };
-    const { denoiseModel: model, denoiseLimitDb: limitDb, voiceGate: gate } = this.cfg;
-    worker.postMessage({ type: 'init', port: channel.port1, model, limitDb, gate }, [channel.port1]);
+    const { denoiseModel: model, denoiseLimitDb: limitDb, voiceGate: gate, keepLaughter: keepLaugh } = this.cfg;
+    worker.postMessage({ type: 'init', port: channel.port1, model, limitDb, gate, keepLaugh }, [channel.port1]);
     this.node!.port.postMessage({ type: 'worker-port', port: channel.port2 }, [channel.port2]);
   }
 
@@ -126,8 +127,8 @@ export class MicPipeline extends EventTarget {
     ) {
       await this.openMic();
     }
-    if (prev.denoiseLimitDb !== audioCfg.denoiseLimitDb || prev.voiceGate !== audioCfg.voiceGate) {
-      this.worker?.postMessage({ type: 'options', limitDb: audioCfg.denoiseLimitDb, gate: audioCfg.voiceGate });
+    if (prev.denoiseLimitDb !== audioCfg.denoiseLimitDb || prev.voiceGate !== audioCfg.voiceGate || prev.keepLaughter !== audioCfg.keepLaughter) {
+      this.worker?.postMessage({ type: 'options', limitDb: audioCfg.denoiseLimitDb, gate: audioCfg.voiceGate, keepLaugh: audioCfg.keepLaughter });
     }
     if (prev.denoiseModel !== audioCfg.denoiseModel) {
       // Пока грузится другая модель, голос идёт без шумодава (worklet пропускает звук насквозь)

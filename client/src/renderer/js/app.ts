@@ -5,7 +5,7 @@ import { PeerSession, type OfferSignal, type PeerEvents } from './peer.ts';
 import { MicPipeline, DENOISE_MODELS, type DenoiseState } from './audio.ts';
 import { probeVideoCodecs, orderCodecs, probeHardwareDecode, preferPeerDecodable, type CodecProbe } from './codecs.ts';
 import { StatsMonitor, describeStats, describeIce, formatKbps, formatPath, type Row, type StatsSample } from './stats.ts';
-import { openSourcePicker, type SourcePick } from './picker.ts';
+import { closeSourcePicker, openSourcePicker, type SourcePick } from './picker.ts';
 import { NativeCaptureTrack, nativeCaptureStatus } from './native-capture.ts';
 import { AppAudioTrack } from './app-audio.ts';
 import { GlitchDetector, type GlitchInfo } from './glitch.ts';
@@ -19,6 +19,12 @@ import type { AvatarWho } from './avatar-sync.ts';
 import { ReactionSound } from './reaction-sound.ts';
 import { ReactionLayer, ReactionPicker } from './reaction-ui.ts';
 import { isCustomReactionKey } from './reactions.ts';
+import { applyTheme } from './themes.ts';
+import { DrawToolbar } from './draw-toolbar.ts';
+import { SoundPanel } from './sound-ui.ts';
+import { builtinSound, renderSound } from './sounds.ts';
+import { DrawLayer, bindPen, containRect } from './draw.ts';
+import { OTHER_ROLE, parseRoles, reconcileRoles, roleAfter } from './roles.ts';
 import { $, toast, renderIcons, setIcon, renderList } from './ui.ts';
 import { playCue, type Cue } from './tones.ts';
 import type { CodecName, Config, HotkeyAction, Renderer, Role } from '../../shared/config';
@@ -96,7 +102,28 @@ type StatsMark = { video: string; path: string; freezes: number; lossy: boolean;
 interface AppState {
   cfg: Config;
   configPath: string;
+  /** Кто мы сейчас: показываем экран или смотрим. Меняется во время сеанса (js/roles.ts) */
   role: Role;
+  /** Место на сервере, выбранное при подключении: 'streamer' держит сервер и порты. До отключения не меняется */
+  seat: Role;
+  /** Это подключение: новое при каждом «Подключиться» (js/roles.ts) */
+  selfId: string;
+  /** Пара подключений, для которой действует счётчик смен ролей */
+  rolePair: [string, string] | null;
+  /** Сколько раз с этим собеседником менялись ролями */
+  swaps: number;
+  /** Умеет ли собеседник меняться ролями; null — ещё не сообщил, false — у него прежняя версия */
+  peerCanSwap: boolean | null;
+  /** Наша просьба поменяться, на которую ждём ответа */
+  swapOut: { id: string; timer: number; pick: SourcePick | null } | null;
+  /** Собеседник увидит рисунок поверх трансляции (сигнал presence); у прежних версий — нет */
+  peerCanDraw: boolean;
+  /** Собеседник услышит звуковую панель (сигнал presence) */
+  peerCanHear: boolean;
+  /** Зритель: включено рисование поверх видео */
+  drawing: boolean;
+  /** Зритель: звук трансляции приглушён клавишей или кнопкой */
+  streamQuiet: boolean;
   signaling: SignalingClient | null;
   sigInfo: string;
   /** Второй участник по данным сервера */
@@ -181,6 +208,16 @@ const state: AppState = {
   cfg: null as unknown as Config, // настройки приходят в init() до всего остального
   configPath: '',
   role: 'streamer',
+  seat: 'streamer',
+  selfId: '',
+  rolePair: null,
+  swaps: 0,
+  peerCanSwap: null,
+  swapOut: null,
+  peerCanDraw: false,
+  peerCanHear: false,
+  drawing: false,
+  streamQuiet: false,
   signaling: null,
   sigInfo: '',
   peer: null,
@@ -243,11 +280,12 @@ let chatPanel: ChatPanel | undefined;
 let reactionSound: ReactionSound | null = null;
 let reactionLayer: ReactionLayer | undefined;
 let streamReactionPicker: ReactionPicker | undefined;
+let soundPanel: SoundPanel | undefined;
 /** Постоянные места аватарок; чат рисует свои сам. Создаются в init(), когда интерфейс готов */
-let avatarViews: Record<'chip' | 'self' | 'stagePeer' | 'stageSelf', AvatarView> | undefined;
+let avatarViews: Record<'chip' | 'stagePeer' | 'stageSelf', AvatarView> | undefined;
 /** Мерцание при речи: класс переключается только при смене состояния, с удержанием после спада */
 const speakingGates = {
-  me: new SpeakingGate((on) => [avatarViews?.self, avatarViews?.stageSelf].forEach((view) => view?.setSpeaking(on))),
+  me: new SpeakingGate((on) => avatarViews?.stageSelf.setSpeaking(on)),
   peer: new SpeakingGate((on) => [avatarViews?.chip, avatarViews?.stagePeer].forEach((view) => view?.setSpeaking(on))),
 };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -374,7 +412,7 @@ function applyPublicIp(ip: string, { fromRouter = false } = {}): void {
   state.publicIp = ip;
   state.share.address = `ws://${ip}:${state.share.port}`;
   if (fromRouter) state.share.fromRouter = true;
-  if (state.role === 'streamer') state.session?.addPublicIp(ip);
+  if (state.seat === 'streamer') state.session?.addPublicIp(ip);
   render();
 }
 
@@ -393,7 +431,7 @@ function openRouterPorts(serverPort: number | null): void {
     .open(serverPort ? [serverPort] : [], udp)
     .catch((err: Error): UpnpState => ({ status: 'unavailable', message: err.message }))
     .then((result) => {
-      if (!state.signaling || state.role !== 'streamer') return;
+      if (!state.signaling || state.seat !== 'streamer') return;
       state.upnp = result;
       if (result.cgnat) {
         toast(
@@ -439,7 +477,7 @@ async function connect(event: Event): Promise<void> {
     const signalingCfg = { ...state.cfg.signaling, password, role, displayName: name, hostServer, serverPort: port || state.cfg.signaling.serverPort };
     if (!hostServer) signalingCfg.url = url;
     state.cfg = await window.duo.saveConfig({ ...state.cfg, signaling: signalingCfg });
-    state.role = role;
+    Object.assign(state, { role, seat: role, selfId: crypto.randomUUID(), rolePair: null, swaps: 0, peerCanSwap: null });
     if (hostServer) await startHostedServer(port, password);
     if (role === 'streamer') prepareShareAddress(hostServer ? port : Number(new URL(url).port) || 80);
     if (role === 'streamer') openRouterPorts(hostServer ? port : null);
@@ -460,6 +498,7 @@ async function connect(event: Event): Promise<void> {
       if (was && (peer?.name !== was.name || peer?.role !== was.role || peer?.ip !== was.ip)) {
         forgetPeer(was);
         stopCallTimer(true); // звонок с прежним собеседником кончился — время нового считается с нуля
+        state.peerCanSwap = null;
       }
       if (state.peer) {
         if (!was) uiCue('join');
@@ -471,7 +510,8 @@ async function connect(event: Event): Promise<void> {
       forgetPeer(state.peer); // свою аватарку он предложит, когда откроются каналы
       stopCallTimer(true); // пришёл новый собеседник на место прежнего — время звонка заново
       state.peer = peer;
-      toast(`${peer.name} подключился`, 'ok');
+      state.peerCanSwap = null;
+      toast(`${peerDisplayName()} подключился`, 'ok');
       uiCue('join');
       onPeerPresent();
       render();
@@ -489,6 +529,7 @@ async function connect(event: Event): Promise<void> {
 }
 
 function onSignalingState(detail: SignalingEvents['state']): void {
+  if (detail.state !== 'open') dropSwapRequest('Связь с сервером прервалась — роли не поменялись. Попробуйте ещё раз.');
   if (detail.state === 'reconnecting') {
     state.sigInfo = `Сервер: ${detail.message}, повтор через ${Math.round((detail.delay ?? 0) / 1000)} с`;
   } else if (detail.state === 'failed') {
@@ -523,8 +564,10 @@ function forgetPeer(was: PeerInfo | null): void {
 }
 
 function onPeerLeft() {
-  toast(`${state.peer?.name ?? 'Собеседник'} отключился`, 'warn');
+  toast(`${peerDisplayName()} отключился`, 'warn');
   uiCue('leave');
+  dropSwapRequest();
+  state.peerCanSwap = null;
   forgetPeer(state.peer);
   state.peer = null;
   state.peerPresence = null;
@@ -540,6 +583,10 @@ async function disconnect(): Promise<void> {
 }
 
 function teardown(): void {
+  dropSwapRequest();
+  window.duo.draw.setTarget(null);
+  setStreamQuiet(false);
+  closeSourcePicker();
   void closeSession();
   if (state.screen) {
     stopCapture(state.screen, state.capture);
@@ -551,6 +598,7 @@ function teardown(): void {
   state.peer = null;
   state.peerPresence = null;
   state.peerHwDecode = null;
+  Object.assign(state, { role: state.seat, rolePair: null, swaps: 0, peerCanSwap: null });
   stopCallTimer(true);
   signaling?.close();
   // Встроенный сервер живёт, пока стример подключён
@@ -579,12 +627,13 @@ function createSession(role: Role, sid?: string): PeerSession {
   }
   const session = new PeerSession({
     role,
+    hosting: state.seat === 'streamer',
     sid,
     cfg: state.cfg,
     send: (msg) => state.signaling?.sendSignal(msg) ?? Promise.resolve(false),
     micTrack: state.mic?.track ?? null,
     serverHost,
-    publicIp: role === 'streamer' ? state.publicIp : null,
+    publicIp: state.seat === 'streamer' ? state.publicIp : null,
   });
   session.on('track', onRemoteTrack);
   session.on('datachannels', () => state.chat.attach(session));
@@ -603,6 +652,7 @@ function createSession(role: Role, sid?: string): PeerSession {
 }
 
 async function startStreamerSession(): Promise<void> {
+  if (state.role !== 'streamer') return;
   void closeSession();
   const session = createSession('streamer');
   await session.startAsStreamer({
@@ -647,10 +697,17 @@ async function handleSignal(msg: Signal): Promise<void> {
   }
   if (msg.kind === 'presence') {
     // Микрофон и звук собеседника — не зависят от WebRTC-сессии
+    state.peerCanDraw = msg.draw === true;
+    state.peerCanHear = msg.sounds === true;
+    reconcileSwaps(msg.roles);
     const mic: MicPresence = ['on', 'off', 'ptt', 'none'].includes(msg.mic as string) ? (msg.mic as MicPresence) : 'on';
     state.peerPresence = { mic, deafened: Boolean(msg.deafened) };
     console.log(`[peer] микрофон ${mic}, звук ${msg.deafened ? 'выключен' : 'включён'}`);
     render();
+    return;
+  }
+  if (msg.kind === 'role-swap') {
+    onSwapSignal(msg);
     return;
   }
   try {
@@ -675,12 +732,15 @@ async function handleSignal(msg: Signal): Promise<void> {
         await session.addRemoteCandidate(msg.candidate as RTCIceCandidateInit);
         break;
       case 'restart-request':
-        session.recover({ force: true });
+        // Просьба могла уйти до смены ролей — тогда восстанавливает уже собеседник
+        if (state.role === 'streamer') session.recover({ force: true });
         break;
       case 'stream-state': {
+        if (state.role !== 'viewer') break; // отправлено до смены ролей
         const info = msg as unknown as StreamStateSignal;
         const wasLive = state.remote.live;
         state.remote = { live: Boolean(info.live), info };
+        if (!info.live) drawLayer?.erase(null);
         if (info.live && !wasLive) {
           toast(`Трансляция началась: ${info.source || 'экран'}`, 'ok');
           uiCue('streamStart');
@@ -851,6 +911,209 @@ async function applySink(playback: Playback): Promise<void> {
   }
 }
 
+// ======================= смена ролей =======================
+
+/** Сколько ждём ответа. Обычно он приходит сразу, но одна из версий спрашивала собеседника */
+const SWAP_REQUEST_MS = 60_000;
+/** За сколько новое направление видео должно согласоваться; иначе WebRTC-сессия пересоздаётся */
+const TAKE_OVER_MS = 6000;
+
+/** declined — от версии, которая спрашивала согласие */
+type SwapDecline = 'declined' | 'renderer' | 'stale';
+
+const sendSwap = (op: 'request' | 'cancel' | 'decline', id: string, extra: object = {}) =>
+  state.signaling?.sendSignal({ kind: 'role-swap', op, id, ...extra }) ?? Promise.resolve(false);
+
+/**
+ * Кнопка «Показать свой экран» / «Передать показ». Подтверждения у собеседника не спрашиваем: программой пользуются
+ * двое своих. Экран при этом без действия его хозяина не показывается: зритель сначала сам выбирает источник, и только
+ * потом роли меняются (трансляция собеседника до этого идёт), а при передаче источник выбирает новый стример.
+ * Повторное нажатие, пока ответа нет, отменяет просьбу.
+ */
+async function onSwapButton(): Promise<void> {
+  if (state.swapOut) {
+    void sendSwap('cancel', state.swapOut.id);
+    clearSwapOut();
+    render();
+    return;
+  }
+  const ready = () => Boolean(state.peer) && state.signaling?.state === 'open' && state.peerCanSwap !== null;
+  if (!ready()) return;
+  if (!state.peerCanSwap) {
+    toast(
+      `У собеседника прежняя версия DuoStream — она не умеет меняться ролями во время сеанса. Попросите обновить программу; ` +
+        'пока поменяться можно, только переподключившись.',
+      'warn',
+      10000,
+    );
+    return;
+  }
+  let pick: SourcePick | null = null;
+  if (state.role === 'viewer') {
+    if (warnTakeOverRenderer()) return;
+    pick = await chooseSource();
+    // Пока выбирали, собеседник мог отключиться или сам передать показ (тогда окно выбора закрылось без выбора)
+    if (!pick || !ready() || !state.peerCanSwap || state.role !== 'viewer' || state.swapOut) return;
+  }
+  const id = crypto.randomUUID();
+  const timer = window.setTimeout(() => {
+    void sendSwap('cancel', id);
+    clearSwapOut();
+    toast(`${peerDisplayName()} не ответил — роли не поменялись`, 'warn');
+    render();
+  }, SWAP_REQUEST_MS);
+  state.swapOut = { id, timer, pick };
+  console.log(`[roles] прошу поменяться ролями (смен: ${state.swaps})`);
+  void sendSwap('request', id, { swaps: state.swaps }).then((sent) => {
+    if (sent || state.swapOut?.id !== id) return;
+    clearSwapOut();
+    toast('Просьба не отправлена: нет связи с сервером', 'warn');
+    render();
+  });
+  render();
+}
+
+function clearSwapOut(): void {
+  clearTimeout(state.swapOut?.timer);
+  state.swapOut = null;
+}
+
+/** Собеседник пропал или связь оборвалась: просьба больше не действует */
+function dropSwapRequest(notice = ''): void {
+  if (!state.swapOut) return;
+  clearSwapOut();
+  if (notice) toast(notice, 'warn');
+}
+
+function onSwapSignal(msg: Signal): void {
+  const id = String(msg.id ?? '');
+  if (msg.op === 'decline') {
+    if (state.swapOut?.id !== id) return;
+    clearSwapOut();
+    const reasons: Record<SwapDecline, string> = {
+      declined: `${peerDisplayName()} отказался меняться ролями`,
+      renderer: `${peerDisplayName()} сейчас не может показывать экран: программа запущена с отрисовкой для просмотра и ждёт перезапуска`,
+      stale: 'Роли не поменялись. Попробуйте ещё раз.',
+    };
+    toast(reasons[msg.reason as SwapDecline] ?? reasons.declined, 'warn', 7000);
+    render();
+  } else if (msg.op === 'request') {
+    if (msg.swaps !== state.swaps) {
+      void sendSwap('decline', id, { reason: 'stale' });
+    } else if (!state.swapOut && state.role === 'viewer' && warnTakeOverRenderer()) {
+      void sendSwap('decline', id, { reason: 'renderer' });
+    } else {
+      // Оба нажали одновременно — тоже сюда: каждый примет просьбу другого, и смена получится одна
+      if (!state.swapOut && state.role === 'viewer') {
+        // В игре окна не видно — что пора выбрать экран, скажут звук и оверлей
+        uiCue('ask');
+        state.lastChat = { id: SWAP_OVERLAY_ID, from: peerDisplayName(), text: 'передал вам показ — выберите экран', at: Date.now() };
+      }
+      commitSwap(state.swaps + 1, { agreed: true });
+    }
+  }
+}
+
+/** id подсказки в оверлее: у сообщений чата они неотрицательные */
+const SWAP_OVERLAY_ID = -1;
+
+/** Счётчик смен из presence собеседника: его согласие на нашу просьбу, а после обрыва — сверка ролей */
+function reconcileSwaps(value: unknown): void {
+  const peer = parseRoles(value);
+  state.peerCanSwap = Boolean(peer);
+  if (!peer) {
+    // Прежняя версия (или другой собеседник с ней) знает только роли, выбранные при подключении
+    state.rolePair = null;
+    commitSwap(0);
+    return;
+  }
+  const { pair, swaps } = reconcileRoles(state.seat, { id: state.selfId, pair: state.rolePair, swaps: state.swaps }, peer);
+  state.rolePair = pair;
+  commitSwap(swaps, { agreed: Boolean(state.swapOut) && swaps === state.swaps + 1 });
+}
+
+/**
+ * Смены считаются состоявшимися: запоминаем счётчик, сообщаем его собеседнику и меняем роль.
+ * @param agreed договорились только что (а не сверили роли после обрыва) — новому стримеру сразу выбор источника
+ */
+function commitSwap(swaps: number, { agreed = false } = {}): void {
+  const pick = state.swapOut?.pick ?? null; // источник, который новый стример выбрал заранее
+  if (swaps !== state.swaps) {
+    clearSwapOut();
+  }
+  state.swaps = swaps;
+  sendPresence(); // раньше offer: собеседник должен узнать о своей роли до него
+  const role = roleAfter(state.seat, swaps);
+  if (role !== state.role) changeRole(role, agreed, pick);
+}
+
+function changeRole(role: Role, agreed: boolean, pick: SourcePick | null): void {
+  console.log(`[roles] ${state.role} → ${role} (смен: ${state.swaps}${agreed ? '' : ', сверка после подключения'})`);
+  closePopovers();
+  closeSourcePicker();
+  // Прежний стример: захват останавливается сразу, до любых согласований
+  const { screen, capture } = state;
+  Object.assign(state, { role, screen: null, capture: null, sourceName: '', nativeStats: null, lastPick: null });
+  if (screen) stopCapture(screen, capture);
+  clearTimeout(state.growthTimer);
+  rampTimers.forEach(clearTimeout);
+  rampTimers = [];
+  pictureStatic = false;
+  staticProbe = null;
+  floorStrikes = 0;
+  cpuLimitStrikes = 0;
+  state.swStrikes = 0;
+  // Прежний зритель: видео и звук трансляции больше не приходят; голос остаётся
+  state.remote = { live: false, info: null };
+  state.remoteVideo = null;
+  state.playback.system.detach();
+  state.glitches?.stop();
+  state.glitches = null;
+  state.recorder.attach(null);
+  drawLayer?.erase(null);
+  window.duo.draw.setTarget(null);
+  setStreamQuiet(false);
+
+  const session = state.session;
+  if (session) {
+    session.setRole(role);
+    state.monitor = new StatsMonitor(session);
+    state.stats = null;
+  }
+  if (screen) uiCue('streamEnd');
+  if (role === 'viewer') {
+    toast(agreed ? `Теперь показывает ${peerDisplayName()}, вы смотрите` : 'Вы снова зритель', 'ok');
+    void sendDecodeCaps();
+  } else {
+    toast(agreed ? (pick ? 'Теперь показываете вы' : `${peerDisplayName()} передал вам показ — выберите экран или окно`) : 'Показываете вы — нажмите «Начать стрим»', 'ok');
+    takeOverStream(agreed).catch((err: Error) => toast(`Ошибка WebRTC: ${err.message}`, 'error'));
+    if (agreed) void (pick ? beginCapture(pick) : startStream());
+  }
+  render();
+}
+
+/**
+ * Новый стример разворачивает видео на себя в том же соединении. Если роли сверены после обрыва (agreed = false:
+ * у собеседника прежней сессии уже нет, даже если у нас она числится живой), P2P сейчас не установлен или новое
+ * направление не согласовалось, соединение пересоздаётся: голос прервётся на секунду, чат и файлы продолжатся.
+ */
+async function takeOverStream(agreed: boolean): Promise<void> {
+  await ensureCodecProbe().catch((err: Error) => console.warn('[codecs]', err.message));
+  const session = state.session;
+  if (state.role !== 'streamer' || !state.peer) return;
+  if (!agreed || session?.pc.connectionState !== 'connected') return startStreamerSession();
+  try {
+    await session.takeOver(sessionCodecOrder());
+    await sleep(TAKE_OVER_MS);
+  } catch (err) {
+    console.warn('[roles] смена направления видео:', (err as Error).message);
+  }
+  // Связь с сервером пропала — ответ и не мог прийти; после переподключения сессия начнётся сама (onPeerPresent)
+  if (state.session !== session || session.role !== 'streamer' || session.sendsVideo || state.signaling?.state !== 'open') return;
+  console.warn('[roles] новое направление видео не согласовалось — пересоздаю сессию');
+  await startStreamerSession();
+}
+
 // ======================= трансляция (стример) =======================
 
 function captureConstraints(video: Config['video']): MediaTrackConstraints {
@@ -890,6 +1153,29 @@ function streamerRendererProblem(): string | null {
   );
 }
 
+/**
+ * Зритель с отрисовкой не через D3D11 собрался показывать. Простой перезапуск не поможет: роль в настройках —
+ * «зритель», и отрисовка вернётся. Поэтому кнопка сначала меняет саму настройку.
+ */
+function warnTakeOverRenderer(): boolean {
+  if (state.activeRenderer === 'd3d11') return false;
+  toast(
+    `Чтобы показывать экран, нужна отрисовка D3D11, а сейчас «${RENDERER_NAME[state.activeRenderer]}» (настройка «Вывод видео»). ` +
+      'Включить D3D11 и перезапустить DuoStream? После перезапуска подключитесь и поменяйтесь ролями снова.',
+    'warn',
+    0,
+    {
+      label: 'Включить и перезапустить',
+      onClick: () =>
+        void window.duo
+          .saveConfig({ ...state.cfg, video: { ...state.cfg.video, renderer: 'd3d11' } })
+          .then(() => window.duo.relaunch())
+          .catch((err: Error) => toast(`Не удалось: ${err.message}`, 'error')),
+    },
+  );
+  return true;
+}
+
 function warnStreamerRenderer(level: 'warn' | 'error' = 'warn'): boolean {
   const problem = streamerRendererProblem();
   if (!problem) return false;
@@ -900,7 +1186,7 @@ function warnStreamerRenderer(level: 'warn' | 'error' = 'warn'): boolean {
 async function startStream(): Promise<void> {
   if (warnStreamerRenderer('error')) return;
   const pick = await chooseSource();
-  if (pick) await beginCapture(pick);
+  if (pick && state.role === 'streamer') await beginCapture(pick);
 }
 
 /**
@@ -928,6 +1214,8 @@ function fillStreamQuality(): void {
 
 /** Всплывающие панели нижней строки: кнопка → панель. Открыта не больше одной. */
 const POPOVERS: Record<string, { button: string; onOpen?: () => void }> = {
+  '#morePanel': { button: '#btnMore' },
+  '#soundPanel': { button: '#btnSounds', onOpen: () => soundPanel?.render() },
   '#streamQualityPanel': { button: '#btnStreamQuality', onOpen: () => fillStreamQuality() },
   '#volumePanel': { button: '#btnVolume' },
   '#reactionPanel': { button: '#btnReact', onOpen: () => streamReactionPicker?.render() },
@@ -1086,6 +1374,11 @@ async function beginCapture(pick: SourcePick, options?: { forceChromium?: boolea
     toast(`Не удалось захватить «${pick.source.name}»: ${(err as Error).message}`, 'error');
     return false;
   }
+  if (state.role !== 'streamer' || !state.signaling) {
+    // Пока источник открывался, роли поменялись или связь закрыли — показывать его уже нельзя
+    stopCapture(capture.stream, capture);
+    return false;
+  }
   const v = state.cfg.video;
   const stream = capture.stream;
   const audioTrack = stream.getAudioTracks()[0];
@@ -1115,6 +1408,9 @@ async function beginCapture(pick: SourcePick, options?: { forceChromium?: boolea
   const previous = { stream: state.screen, capture: state.capture };
   Object.assign(state, { screen: stream, capture, sourceName: pick.source.name, lastPick: pick, lastEncoderRestart: 0, nativeStats: null });
   syncDebugFrames();
+  if (previous.stream) eraseDrawing(null); // рисунок относился к прежней картинке
+  // Где показывать рисунок зрителя. Положение окна знает только собственный захват
+  window.duo.draw.setTarget(capture.engine === 'native' || pick.source.type === 'screen' ? pick.source.id : null);
   stopCapture(previous.stream, previous.capture);
 
   const width = Math.round(capture.width / capture.scale);
@@ -1128,6 +1424,7 @@ async function beginCapture(pick: SourcePick, options?: { forceChromium?: boolea
     await state.session.setScreen(stream, { scaleDownBy: capture.scale });
     sendStreamState();
   }
+  if (state.screen !== stream) return false; // пока подставляли трек, трансляцию остановили или роли поменялись
   // Энкодер создаётся под первый кадр — запоминаем его размер сразу, не дожидаясь статистики
   state.session?.noteEncodedFrame(width, height);
   // Потолок «картинка замерла» относился к прежнему источнику
@@ -1328,6 +1625,8 @@ async function stopStream(reason?: string): Promise<void> {
   const capture = state.capture;
   Object.assign(state, { screen: null, capture: null, sourceName: '', nativeStats: null });
   state.recorder.attach(null);
+  drawLayer?.erase(null);
+  window.duo.draw.setTarget(null);
   stopCapture(stream, capture);
   uiCue('streamEnd');
   if (state.session) await state.session.setScreen(null);
@@ -1532,7 +1831,9 @@ function applyPeerCodecOrder(): void {
 /** Сообщаем собеседнику, выключен ли у нас микрофон и звук (сигнальным сообщением — сессия не нужна) */
 function sendPresence(): void {
   if (state.signaling?.state !== 'open' || !state.peer) return;
-  const presence = { mic: micPresence(), deafened: state.deafened };
+  // roles — для смены ролей во время сеанса; прежние версии это поле не замечают
+  const roles = { id: state.selfId, pair: state.rolePair, swaps: state.swaps };
+  const presence = { mic: micPresence(), deafened: state.deafened, roles, draw: true, sounds: true };
   const key = JSON.stringify(presence);
   if (key === state.presenceSent) return;
   state.presenceSent = key;
@@ -1609,7 +1910,8 @@ function publishOverlay(): void {
   if (v) stream = `${v.direction === 'out' ? 'Стрим' : 'Смотрите'}: ${v.width}×${v.height} · ${Math.round(v.fps)} к/с · ${formatKbps(v.kbps)}${ping}`;
   else if (state.role === 'streamer' && state.screen) stream = 'Стрим запускается…';
   else if (state.peer) stream = `Голосовой чат${ping}`;
-  else stream = state.role === 'streamer' ? 'Ожидание зрителя' : 'Ожидание стримера';
+  else stream = state.seat === 'streamer' ? 'Ожидание зрителя' : 'Ожидание стримера';
+  if (state.streamQuiet) stream += ' · звук приглушён';
   const last = state.lastChat;
   window.duo.overlay.update({
     active,
@@ -1617,7 +1919,7 @@ function publishOverlay(): void {
     mic,
     micOff: !micOn,
     meSpeaking: isMeSpeaking(state.mic?.level() ?? 0),
-    peerName: state.peer?.name ?? null,
+    peerName: state.peer ? peerDisplayName() : null,
     peerSpeaking: isPeerSpeaking(voice),
     peerState: peerStateText(),
     deafened: state.deafened,
@@ -1625,6 +1927,160 @@ function publishOverlay(): void {
     message: last && Date.now() - last.at < OVERLAY_MESSAGE_MS ? `${last.from}: ${last.text}` : null,
     reaction: state.lastReaction && Date.now() - state.lastReaction.at < OVERLAY_REACTION_MS ? state.lastReaction.text : null,
   });
+}
+
+// ======================= рисование, стоп-кадр, окно в окне =======================
+
+let drawLayer: DrawLayer | null = null;
+
+/** Где на холсте лежит сам кадр: вокруг него могут быть чёрные поля */
+function stageFrame() {
+  const canvas = $<HTMLCanvasElement>('#drawLayer');
+  const video = $<HTMLVideoElement>('#video');
+  return containRect(canvas.clientWidth, canvas.clientHeight, video.videoWidth, video.videoHeight);
+}
+
+
+
+/** Стирает у обоих: линию или весь рисунок */
+function eraseDrawing(id: number | null): void {
+  drawLayer?.erase(id);
+  window.duo.draw.erase(id);
+  state.chat.sendDrawErase(id);
+  render();
+}
+
+function undoDrawing(): void {
+  const id = drawLayer?.lastOwn() ?? null;
+  if (id !== null) eraseDrawing(id);
+}
+
+function setupDrawing(): void {
+  const canvas = $<HTMLCanvasElement>('#drawLayer');
+  const layer = (drawLayer = new DrawLayer(canvas, stageFrame));
+  const toolbar = new DrawToolbar({ onUndo: undoDrawing, onClear: () => eraseDrawing(null), onClose: toggleDrawing });
+  bindPen(canvas, stageFrame, () => toolbar.style, (segment) => {
+    if (!state.drawing) return;
+    layer.add(segment, 'me');
+    state.chat.sendDraw(segment);
+  });
+  state.chat.on('draw', (segment) => {
+    if (state.role !== 'streamer' || !state.screen) return;
+    layer.add(segment, 'peer');
+    if (state.cfg.app.drawing) window.duo.draw.show(segment);
+    if (segment.style?.keep) render(); // в меню появится «Стереть рисунок»
+  });
+  state.chat.on('draw-erase', ({ id }) => {
+    layer.erase(id);
+    window.duo.draw.erase(id);
+    render();
+  });
+}
+
+/** Звуковая панель: играет у обоих, у каждого — со своей громкостью реакций */
+function playPanelSound(key: string): void {
+  if (!state.peerCanHear) {
+    toast('У собеседника прежняя версия DuoStream — звук услышите только вы. Попросите обновить программу.', 'warn', 6000);
+  }
+  state.chat.sendSound(key);
+}
+
+function onPanelSound({ key, who }: { key: string; who: 'me' | 'peer' }): void {
+  const sync = state.chat.reactions;
+  const builtin = builtinSound(key);
+  if (builtin) void reactionSound?.playReady(renderSound(builtin), who === 'peer');
+  else sync.playSound(key, who === 'peer');
+  const label = builtin ? `${builtin.emoji} ${builtin.name}` : `🎵 ${sync.label(key)}`;
+  if (who === 'peer') state.lastReaction = { text: `${peerDisplayName()}: ${label}`, at: Date.now() };
+  reactionLayer?.spawn(key, builtin?.emoji ?? '🎵');
+}
+
+function toggleDrawing(): void {
+  if (!state.drawing && !state.peerCanDraw) {
+    toast('У собеседника прежняя версия DuoStream — рисунок он не увидит. Попросите обновить программу.', 'warn', 8000);
+    return;
+  }
+  state.drawing = !state.drawing;
+  render();
+}
+
+/** Кадр потока: с видео на сцене, а если его там нет (предпросмотр выключен) — через временный элемент */
+async function grabFrame(stream: MediaStream): Promise<OffscreenCanvas> {
+  let video = $<HTMLVideoElement>('#video');
+  const own = video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
+  if (!own) {
+    video = document.createElement('video');
+    video.muted = true;
+    video.srcObject = stream;
+    video.play().catch(() => {});
+    await Promise.race([new Promise((resolve) => video.requestVideoFrameCallback(resolve)), sleep(2000)]);
+  }
+  try {
+    const { videoWidth: width, videoHeight: height } = video;
+    if (!width) throw new Error('кадров сейчас нет');
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(video, 0, 0);
+    drawLayer?.paint(ctx, { x: 0, y: 0, width, height }); // рисунок остаётся и на стоп-кадре
+    return canvas;
+  } finally {
+    if (!own) video.srcObject = null;
+  }
+}
+
+let snapshotBusy = false;
+
+/** Текущий кадр трансляции — картинкой в чат. Возвращает, отправлен ли он */
+async function sendSnapshot(): Promise<boolean> {
+  const stream = state.role === 'streamer' ? state.screen : state.remote.live ? state.remoteVideo : null;
+  if (!stream || !state.peer || snapshotBusy) return false;
+  snapshotBusy = true;
+  try {
+    const canvas = await grabFrame(stream);
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+    const now = new Date();
+    const stamp = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 19).replace('T', ' ').replaceAll(':', '-');
+    state.chat.sendFiles([new File([blob], `Стоп-кадр ${stamp}.jpg`, { type: 'image/jpeg' })]);
+    toast('Стоп-кадр отправлен в чат', 'ok', 2000);
+    return true;
+  } catch (err) {
+    toast(`Стоп-кадр не получился: ${(err as Error).message}`, 'warn');
+    return false;
+  } finally {
+    snapshotBusy = false;
+  }
+}
+
+/** Зритель: трансляция в маленьком окошке поверх остальных окон */
+async function togglePip(): Promise<void> {
+  try {
+    if (document.pictureInPictureElement) await document.exitPictureInPicture();
+    else await $<HTMLVideoElement>('#video').requestPictureInPicture();
+  } catch (err) {
+    toast(`Окно в окне не открылось: ${(err as Error).message}`, 'warn');
+  }
+}
+
+/** Кнопки рисования, стоп-кадра и окна в окне — пока есть что показывать */
+function renderStageTools(watching: boolean, streaming: boolean): void {
+  if (!watching) state.drawing = false;
+  $('#btnDraw').hidden = !watching;
+  $('#btnDraw').setAttribute('aria-pressed', String(state.drawing));
+  $('#drawLayer').classList.toggle('active', state.drawing);
+  $('#drawToolbar').hidden = !state.drawing;
+  $('#btnEraseDrawing').hidden = !(state.role === 'streamer' && drawLayer?.kept);
+  const canPlay = Boolean(state.signaling && state.peer);
+  $('#btnSounds').hidden = !canPlay;
+  $<HTMLButtonElement>('#btnSounds').disabled = !state.chat.connected;
+  if (!canPlay && !$('#soundPanel').hidden) togglePopover('#soundPanel', false);
+  $('#btnSnapshot').hidden = !streaming;
+  $<HTMLButtonElement>('#btnSnapshot').disabled = !state.chat.connected;
+  $('#btnPip').hidden = !watching;
+  $('#btnPip').setAttribute('aria-pressed', String(Boolean(document.pictureInPictureElement)));
+  if (!watching && document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  $('#btnQuietStream').hidden = state.role === 'streamer';
+  $('#btnQuietStream').setAttribute('aria-pressed', String(state.streamQuiet));
+  $('#btnVolume').classList.toggle('quiet', state.streamQuiet);
 }
 
 // ======================= обновления =======================
@@ -1686,6 +2142,12 @@ function onHotkey({ action, phase }: { action: HotkeyAction; phase: HotkeyPhase 
     cue(state.deafened ? 'deafen' : 'undeafen');
   } else if (action === 'toggleDenoise' && state.mic) {
     void toggleDenoise().then(() => cue(state.mic?.denoiseWanted ? 'on' : 'off'));
+  } else if (action === 'snapshot') {
+    void sendSnapshot().then((sent) => sent && cue('on'));
+  } else if (action === 'quietStream') {
+    if (state.role !== 'viewer' || !state.remote.live) return;
+    setStreamQuiet(!state.streamQuiet);
+    cue(state.streamQuiet ? 'off' : 'on');
   } else if (action === 'markGlitch') {
     void markGlitch(true);
   } else if (action === 'toggleStream' && state.role === 'streamer' && state.signaling) {
@@ -1719,9 +2181,10 @@ function denoiseSummary(): string {
     mic.model === 'dfn3' && state.cfg.audio.voiceGate
       ? `, порог (${mic.vad ? 'Silero VAD' : 'по SNR'}) открыт ${Math.round(p.gateOpen * 100)}% времени`
       : '';
+  const laugh = p.laugh > 0 ? `, смех ${Math.round(p.laugh * 100)}%` : '';
   return (
     `${mic.model ? DENOISE_MODELS[mic.model] : '?'} · ${p.avgMs.toFixed(2)} мс на кадр ${frameMs} мс ` +
-    `(макс ${p.maxMs.toFixed(1)}), пропусков ${p.underruns + p.dropped}${gate}`
+    `(макс ${p.maxMs.toFixed(1)}), пропусков ${p.underruns + p.dropped}${gate}${laugh}`
   );
 }
 
@@ -1975,7 +2438,10 @@ async function saveSettings(next: Config, { notice = 'Настройки сох�
 
   const codecsChanged = pv.codecs.join() !== cv.codecs.join() || pv.preferHardware !== cv.preferHardware;
   const bitrateChanged = pv.bitrateKbps !== cv.bitrateKbps || pv.minBitrateKbps !== cv.minBitrateKbps;
-  if (state.role === 'streamer' && state.signaling && (codecsChanged || captureChanged)) await ensureCodecProbe(true);
+  if (codecsChanged || captureChanged) {
+    if (state.role === 'streamer' && state.signaling) await ensureCodecProbe(true);
+    else state.probe = null; // проверится заново, когда начнём показывать (смена ролей, подключение стримером)
+  }
 
   const session = state.session;
   if (session) {
@@ -2060,17 +2526,18 @@ function render(): void {
   if (signaling) {
     if (signaling.state === 'reconnecting') [tone, text] = ['busy', state.sigInfo || 'Переподключение…'];
     else if (signaling.state !== 'open') [tone, text] = ['busy', 'Подключение к серверу…'];
-    else if (!state.peer) [tone, text] = ['busy', streamer ? 'Ожидание зрителя' : 'Ожидание стримера'];
+    else if (!state.peer) [tone, text] = ['busy', state.seat === 'streamer' ? 'Ожидание зрителя' : 'Ожидание стримера'];
     else if (pcState === 'connected') [tone, text] = ['ok', 'P2P-соединение установлено'];
     else if (pcState === 'failed') [tone, text] = ['error', 'P2P-соединение не удалось'];
     else [tone, text] = ['busy', 'Установка P2P-соединения…'];
   }
   $('#status').dataset.tone = tone;
   $('#statusText').textContent = text;
+  $('#status').title = text;
   const presence = state.peer ? state.peerPresence : null;
   const ptt = presence?.mic === 'ptt' ? ' · рация' : '';
   $('#peerChip').hidden = !state.peer;
-  $('#peerName').textContent = state.peer ? `${ROLE_NAME[state.peer.role]}: ${state.peer.name}${ptt}` : '';
+  $('#peerName').textContent = state.peer ? `${ROLE_NAME[OTHER_ROLE[state.role]]}: ${peerDisplayName()}${ptt}` : '';
   $('#peerMicOff').hidden = !presence || !['off', 'none'].includes(presence.mic);
   $('#peerMicOff').title = presence?.mic === 'none' ? 'У собеседника нет микрофона' : 'У собеседника выключен микрофон';
   $('#peerDeafened').hidden = !presence?.deafened;
@@ -2102,14 +2569,14 @@ function render(): void {
           : 'Можно начать заранее — зритель увидит трансляцию сразу после подключения.',
       };
   } else if (connected) {
-    if (!state.peer) message = { title: 'Ожидание стримера', sub: 'Стример ещё не подключился к серверу.', spinner: true };
+    if (!state.peer) message = { title: 'Ожидание собеседника', sub: 'Он ещё не подключился к серверу.', spinner: true };
     else if (pcState !== 'connected')
       message = {
         title: 'Установка P2P-соединения…',
         sub: 'Обмен ICE-кандидатами со стримером. Если затянулось — подробности по кнопке «Соединение…» справа внизу.',
         spinner: true,
       };
-    else if (!state.remote.live) message = { title: `${state.peer.name} ещё не начал трансляцию`, sub: 'Голосовой чат уже работает.' };
+    else if (!state.remote.live) message = { title: `${peerDisplayName()} ещё не начал трансляцию`, sub: 'Голосовой чат уже работает.' };
     else if (state.remoteVideo) videoStream = state.remoteVideo;
   }
   const video = $<HTMLVideoElement>('#video');
@@ -2127,14 +2594,14 @@ function render(): void {
     $('#stageSpinner').hidden = !message.spinner;
   }
   // Пока зритель не подключился — показываем стримеру адрес, который нужно ему передать
-  const share = Boolean(message) && streamer && Boolean(state.share) && !state.peer;
+  const share = Boolean(message) && state.seat === 'streamer' && Boolean(state.share) && !state.peer;
   $('#shareBox').hidden = !share;
   if (share) $('#shareAddress').textContent = state.share!.address;
   $('#shareNote').textContent = share ? upnpNote() : '';
   // Аватарки на сцене — собеседник на связи, а видео нет
   const stageAvatars = Boolean(message) && Boolean(state.peer) && pcState === 'connected';
   $('#stageAvatars').hidden = !stageAvatars;
-  if (stageAvatars) $('#stagePeerName').textContent = state.peer!.name;
+  if (stageAvatars) $('#stagePeerName').textContent = peerDisplayName();
   renderAvatars();
 
   // Кнопки
@@ -2144,18 +2611,32 @@ function render(): void {
   streamBtn.classList.toggle('danger', Boolean(state.screen));
   setIcon(streamBtn.querySelector<HTMLElement>('i')!, state.screen ? 'stop' : 'screen');
   streamBtn.querySelector('span')!.textContent = state.screen ? 'Остановить стрим' : 'Начать стрим';
+  const streaming = streamer ? Boolean(state.screen) : state.remote.live;
+  // Смена ролей: собеседник есть и уже сообщил, умеет ли он меняться
+  const swapBtn = $<HTMLButtonElement>('#btnSwapRoles');
+  swapBtn.hidden = !(connected && state.peer);
+  swapBtn.disabled = signaling?.state !== 'open' || state.peerCanSwap === null;
+  swapBtn.querySelector('span')!.textContent = state.swapOut ? 'Ждём ответа — отменить' : streamer ? 'Передать показ' : 'Показать свой экран';
+  swapBtn.title = state.swapOut
+    ? 'Собеседник ещё не ответил. Щелчок — отменить просьбу'
+    : streamer
+      ? 'Собеседник показывает, вы смотрите. Экран он выберет сам; разговор и чат не прерываются'
+      : 'Вы показываете, собеседник смотрит. Сначала выберите экран или окно; разговор и чат не прерываются';
+  // Во время трансляции кнопка нужна редко — уходит в меню «…»; без неё это главное действие зрителя
+  const swapHome = streaming ? $('#morePanel') : $('.group.center');
+  if (swapBtn.parentElement !== swapHome) swapHome.prepend(swapBtn);
   // Смена источника и качества — только во время трансляции
   const live = connected && streamer && Boolean(state.screen);
   $('#btnSwitchSource').hidden = !live;
   $('#btnStreamQuality').hidden = !live;
-  $('#streamQualityText').textContent = streamQualityLabel(state.cfg.video);
+  $('#streamQualityText').textContent = `Качество: ${streamQualityLabel(state.cfg.video)}`;
   if (!live && !$('#streamQualityPanel').hidden) togglePopover('#streamQualityPanel', false);
   // Реакции на трансляцию — у стримера и у зрителя, пока она идёт и есть с кем обмениваться
-  const streaming = streamer ? Boolean(state.screen) : state.remote.live;
   const canReact = connected && Boolean(state.peer) && streaming;
   $('#btnReact').hidden = !canReact;
   $<HTMLButtonElement>('#btnReact').disabled = !state.chat.connected;
   if (!canReact && !$('#reactionPanel').hidden) togglePopover('#reactionPanel', false);
+  renderStageTools(connected && !streamer && Boolean(videoStream), canReact);
   $('#btnDisconnect').hidden = !connected;
 
   const mic = state.mic;
@@ -2190,11 +2671,18 @@ function render(): void {
   $('#streamSendWrap').hidden = !streamer;
   // Отметка глюка — когда есть собеседник и идёт видео (у кого-то из двоих)
   $('#btnMarkGlitch').hidden = !state.cfg.app.debugFrames || !state.peer || !(state.screen || state.remote?.live);
+  $('#btnMore').hidden = ![...$('#morePanel').children].some((el) => !(el as HTMLElement).hidden);
+  if ($('#btnMore').hidden && !$('#morePanel').hidden) togglePopover('#morePanel', false);
   chatPanel?.setAvailable(Boolean(state.peer));
 }
 
 const myDisplayName = () => state.cfg.signaling.displayName || ROLE_NAME[state.role];
-const peerDisplayName = () => state.peer?.name ?? 'Собеседник';
+/** Кто не указал имя, на сервере записан ролью, выбранной при подключении, — после смены ролей она неверна */
+function peerDisplayName(): string {
+  const { peer } = state;
+  if (!peer) return 'Собеседник';
+  return peer.name === ROLE_NAME[peer.role] ? ROLE_NAME[OTHER_ROLE[state.role]] : peer.name;
+}
 
 /** Текущие аватарки — в постоянные места и в чат; те же данные не перезапускают видео */
 function renderAvatars(): void {
@@ -2203,7 +2691,6 @@ function renderAvatars(): void {
     const { me, peer } = state.chat.avatars;
     views.chip.set(peer, peerDisplayName());
     views.stagePeer.set(peer, peerDisplayName());
-    views.self.set(me, myDisplayName());
     views.stageSelf.set(me, myDisplayName());
   }
   chatPanel?.updateAvatars();
@@ -2223,8 +2710,14 @@ async function setReactionAudio(enabled: boolean, volume: number, persist: boole
   if (persist) state.cfg = await window.duo.saveConfig({ ...state.cfg, audio: { ...state.cfg.audio, reactionSounds: enabled, reactionVolume: volume } });
 }
 
+/** Тема применяется и запоминается сразу, без «Сохранить» */
+async function setTheme(id: string): Promise<void> {
+  await applyTheme(id);
+  state.cfg = await window.duo.saveConfig({ ...state.cfg, app: { ...state.cfg.app, theme: id } });
+}
+
 function openSettings(tab?: string): void {
-  void settingsDialog.open(state.cfg, state.configPath, { viewerIp: state.role === 'streamer' ? state.peer?.ip : null, tab });
+  void settingsDialog.open(state.cfg, state.configPath, { viewerIp: state.seat === 'streamer' ? state.peer?.ip : null, tab });
 }
 
 /** Реакции у обоих: всплывающие поверх видео, звук и файлы своих реакций */
@@ -2238,7 +2731,7 @@ function bindReactions(): void {
   state.chat.on('stream-reaction', ({ key, who }) => {
     if (!(state.role === 'streamer' ? state.screen : state.remote.live)) return; // от собеседника могло прийти уже после конца трансляции
     sync.playSound(key, who === 'peer');
-    if (who === 'peer') state.lastReaction = { text: `${state.peer?.name ?? 'Собеседник'}: ${sync.label(key)}`, at: Date.now() };
+    if (who === 'peer') state.lastReaction = { text: `${peerDisplayName()}: ${sync.label(key)}`, at: Date.now() };
     // Своя реакция читается с диска за доли секунды; чужая показывается сразу — пока файла нет, заглушкой
     if (who === 'me' && isCustomReactionKey(key) && !sync.media(key)) void sync.ensureMedia(key).finally(() => reactionLayer?.spawn(key));
     else {
@@ -2310,11 +2803,26 @@ function setupFullscreenIdle(): void {
  */
 const sliderGain = (fraction: number) => fraction * fraction;
 
+/** Приглушённая трансляция: примерно −16 дБ — слышно, но разговору не мешает */
+const QUIET_GAIN = 0.16;
+let streamGain = 1; // усиление по ползунку «Звук трансляции»
+
+function applyStreamGain(): void {
+  state.playback.system.setVolume(state.streamQuiet ? streamGain * QUIET_GAIN : streamGain);
+}
+
+function setStreamQuiet(on: boolean): void {
+  if (state.streamQuiet === on) return;
+  state.streamQuiet = on;
+  applyStreamGain();
+  render();
+}
+
 /** Ползунки громкости (в процентах, выше 100 — усиление) и их запомненные значения */
 function restoreVolumes(): void {
   const sliders: [string, string, (v: number) => void][] = [
     ['voiceVolume', 'Голос собеседника', (v) => state.playback.voice.setVolume(v)],
-    ['streamVolume', 'Звук трансляции', (v) => state.playback.system.setVolume(v)],
+    ['streamVolume', 'Звук трансляции', (v) => ((streamGain = v), applyStreamGain())],
     // Стример: насколько громко звук игры/окна уходит зрителю
     ['streamSendVolume', 'Звук трансляции для зрителя', (v) => state.capture?.sendGain?.setVolume(v)],
   ];
@@ -2364,8 +2872,25 @@ function bindEvents(): void {
     if (!(e.target as Element).closest('.popover-anchor')) closePopovers();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closePopovers();
+    if (state.drawing && e.ctrlKey && e.code === 'KeyZ' && !(e.target as Element).closest('input, textarea')) {
+      e.preventDefault();
+      undoDrawing();
+    }
+    if (e.key !== 'Escape') return;
+    closePopovers();
+    if (state.drawing) toggleDrawing();
   });
+  $('#btnSwapRoles').addEventListener('click', () => void onSwapButton());
+  $('#btnDraw').addEventListener('click', toggleDrawing);
+  $('#btnEraseDrawing').addEventListener('click', () => eraseDrawing(null));
+  $('#btnSnapshot').addEventListener('click', () => void sendSnapshot());
+  $('#btnPip').addEventListener('click', () => void togglePip());
+  $('#btnQuietStream').addEventListener('click', () => setStreamQuiet(!state.streamQuiet));
+  $('#video').addEventListener('leavepictureinpicture', () => {
+    $<HTMLVideoElement>('#video').play().catch(() => {}); // крестик окошка ставит видео на паузу
+    render();
+  });
+  $('#video').addEventListener('enterpictureinpicture', render);
   $('#btnDisconnect').addEventListener('click', disconnect);
   $<HTMLButtonElement>('#btnMic').addEventListener('click', toggleMic);
   $('#btnDeafen').addEventListener('click', toggleDeafen);
@@ -2386,7 +2911,10 @@ function bindEvents(): void {
   setupFullscreenIdle();
   $<HTMLVideoElement>('#video').addEventListener('dblclick', toggleFullscreen);
   $('#btnSettings').addEventListener('click', () => openSettings());
-  $('#btnSelfAvatar').addEventListener('click', () => openSettings('profile'));
+  // Пункт меню «…» выбран — меню закрывается («Качество» открывает на его месте свою панель)
+  $('#morePanel').addEventListener('click', () => {
+    if (!$('#morePanel').hidden) closePopovers();
+  });
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.code === 'KeyM') {
       e.preventDefault();
@@ -2403,6 +2931,7 @@ async function init(): Promise<void> {
   state.cfg = config;
   state.configPath = path;
   state.role = config.signaling.role;
+  await applyTheme(config.app.theme);
   if (error) toast(error, 'error', 12000);
   state.nativeStatus = await nativeCaptureStatus();
   setInterval(() => void checkEncoderActivity().catch(() => {}), STATIC_CHECK_MS);
@@ -2424,6 +2953,7 @@ async function init(): Promise<void> {
     reactions: state.chat.reactions,
     reactionSound: () => reactionSound,
     onReactionAudio: setReactionAudio,
+    onTheme: (id) => void setTheme(id),
   });
   chatPanel = new ChatPanel(state.chat, {
     peerName: peerDisplayName,
@@ -2432,6 +2962,8 @@ async function init(): Promise<void> {
     openReactionSettings: () => openSettings('reactions'),
     onIncoming: () => chatCue(),
   });
+  soundPanel = new SoundPanel(state.chat.reactions, { player: () => reactionSound, enabled: () => state.cfg.audio.reactionSounds, onPlay: playPanelSound });
+  state.chat.on('sound', onPanelSound);
   reactionLayer = new ReactionLayer($('#reactionLayer'), state.chat.reactions);
   streamReactionPicker = new ReactionPicker($('#reactionPanel'), state.chat.reactions, {
     onPick: (key) => void state.chat.sendStreamReaction(key),
@@ -2442,7 +2974,6 @@ async function init(): Promise<void> {
   });
   avatarViews = {
     chip: new AvatarView($('#peerAvatar')),
-    self: new AvatarView($('#selfAvatar')),
     stagePeer: new AvatarView($('#stagePeerAvatar')),
     stageSelf: new AvatarView($('#stageSelfAvatar')),
   };
@@ -2454,6 +2985,7 @@ async function init(): Promise<void> {
   fillConnectForm();
   bindEvents();
   bindReactions();
+  setupDrawing();
   restoreVolumes();
   void refreshOutputs();
   render();
@@ -2475,7 +3007,7 @@ async function init(): Promise<void> {
   state.chat.on('change', ({ item }) => {
     if (item && !item.mine && (item.kind === 'msg' || item.status === 'offered')) {
       const text = item.kind === 'msg' ? hideSpoilers(item.text) : `файл «${item.name}»`;
-      state.lastChat = { id: item.id, from: state.peer?.name ?? 'Собеседник', text: text.slice(0, 200), at: Date.now() };
+      state.lastChat = { id: item.id, from: peerDisplayName(), text: text.slice(0, 200), at: Date.now() };
     }
   });
   // Удалённое не должно оставаться в оверлее

@@ -22,6 +22,7 @@ import {
   SAMPLE_RATE,
 } from '../src/renderer/audio/dtln-core.ts';
 import { DfnDenoiser, DFN_FRAME, VoiceGate } from '../src/renderer/audio/dfn-core.ts';
+import { LaughDetector } from '../src/renderer/audio/laugh-core.ts';
 import { SileroVad } from '../src/renderer/audio/vad-core.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -280,12 +281,14 @@ async function createDenoiser(model: string, limitDb: number, gate: boolean): Pr
   if (!gate) return { denoiser: dfn, frame: DFN_FRAME };
   const voiceGate = new VoiceGate();
   const vad = await SileroVad.create(ort, fs.readFileSync(path.join(modelsDir, 'silero', 'silero_vad.onnx')));
+  const laughs = new LaughDetector();
   const denoiser = {
     process: async (frame: Float32Array) => {
       const prob = await vad.push(frame);
       const out = await dfn.process(frame);
       voiceGate.observe(dfn.alignedInput, dfn.enhanced);
-      return voiceGate.process(out, voiceGate.speechByVad(prob));
+      const laugh = laughs.push(dfn.alignedInput, prob);
+      return voiceGate.process(out, voiceGate.speechByVad(prob) || laugh, dfn.alignedInput, laugh && prob < 0.5);
     },
   };
   return { denoiser, frame: DFN_FRAME };

@@ -1,4 +1,5 @@
 // Окно настроек: читает и правит копию stream.config.json.
+import { ThemePicker } from './themes.ts';
 import { $, renderList, toast } from './ui.ts';
 import { playMessageCue, playTestTone } from './tones.ts';
 import { AvatarView, avatarFitsResolution } from './avatar.ts';
@@ -32,6 +33,8 @@ export const HOTKEY_ACTIONS: [HotkeyAction, string][] = [
   ['pushToTalk', 'Рация — говорить, пока клавиша зажата'],
   ['toggleDenoise', 'Шумодав вкл/выкл'],
   ['toggleStream', 'Начать / остановить трансляцию (стример)'],
+  ['snapshot', 'Стоп-кадр трансляции — в чат'],
+  ['quietStream', 'Приглушить звук трансляции / вернуть (зритель)'],
   ['markGlitch', 'Отметить глюк картинки — сохранить последние 2 с кадров у обоих'],
 ];
 
@@ -47,6 +50,7 @@ export class SettingsDialog {
   private readonly getDiagnostics: () => Promise<Row[]>;
   private readonly tabs: HTMLButtonElement[];
   private cfg!: Config;
+  private readonly themes: ThemePicker;
   private viewerIp: string | null = null;
   private recordingAction: HotkeyAction | null = null;
   private readonly avatars: AvatarSync;
@@ -63,6 +67,7 @@ export class SettingsDialog {
     reactions,
     reactionSound,
     onReactionAudio,
+    onTheme,
   }: {
     onSave: (cfg: Config) => Promise<void>;
     getDiagnostics: () => Promise<Row[]>;
@@ -71,11 +76,16 @@ export class SettingsDialog {
     reactions: ReactionSync;
     reactionSound: () => ReactionSound | null;
     onReactionAudio: (enabled: boolean, volume: number, persist: boolean) => Promise<void>;
+    onTheme: (id: string) => void;
   }) {
     this.onSave = onSave;
     this.getDiagnostics = getDiagnostics;
     this.avatars = avatars;
     this.myName = myName;
+    this.themes = new ThemePicker((id) => {
+      this.cfg.app.theme = id; // «Сохранить» остальное не должно вернуть прежнюю
+      onTheme(id);
+    });
     this.reactionSettings = new ReactionSettings({ sync: reactions, sound: reactionSound, onAudio: onReactionAudio });
     avatars.on('change', ({ who }) => who === 'me' && this.renderAvatar());
     $('#btnAvatarPick').addEventListener('click', () => void this.pickAvatar());
@@ -155,6 +165,7 @@ export class SettingsDialog {
   async open(cfg: Config, configPath: string, { viewerIp = null, tab = 'video' }: { viewerIp?: string | null; tab?: string } = {}): Promise<void> {
     this.cfg = structuredClone(cfg);
     this.renderAvatar();
+    void this.themes.open(cfg.app.theme);
     $<HTMLInputElement>('#sAllowedIps').value = this.cfg.signaling.allowedIps.join('\n');
     this.viewerIp = viewerIp;
     this.updateAllowViewer();
@@ -176,6 +187,7 @@ export class SettingsDialog {
     $<HTMLInputElement>('#sDenoise').checked = a.noiseSuppression;
     setSelect($<HTMLSelectElement>('#sDenoiseModel'), a.denoiseModel);
     setSelect($<HTMLSelectElement>('#sDenoiseLimit'), String(a.denoiseLimitDb), `до −${a.denoiseLimitDb} дБ`);
+    $<HTMLInputElement>('#sKeepLaughter').checked = a.keepLaughter;
     $<HTMLInputElement>('#sVoiceGate').checked = a.voiceGate;
     this.updateDenoiseFields();
     $<HTMLInputElement>('#sEcho').checked = a.echoCancellation;
@@ -208,6 +220,7 @@ export class SettingsDialog {
     $<HTMLInputElement>('#sJitter').value = String(p.streamBufferMs);
     $<HTMLInputElement>('#sVoiceBuffer').value = String(p.voiceBufferMs);
     $<HTMLInputElement>('#sAutoUpdate').checked = this.cfg.app.autoUpdate;
+    $<HTMLInputElement>('#sDrawing').checked = this.cfg.app.drawing;
     $<HTMLInputElement>('#sDebugFrames').checked = this.cfg.app.debugFrames;
     $<HTMLInputElement>('#sOverlay').checked = this.cfg.app.overlay.enabled;
     setSelect($<HTMLSelectElement>('#sOverlayCorner'), this.cfg.app.overlay.corner);
@@ -451,6 +464,7 @@ export class SettingsDialog {
       noiseSuppression: $<HTMLInputElement>('#sDenoise').checked,
       denoiseModel: $<HTMLInputElement>('#sDenoiseModel').value,
       denoiseLimitDb: num('#sDenoiseLimit'),
+      keepLaughter: $<HTMLInputElement>('#sKeepLaughter').checked,
       voiceGate: $<HTMLInputElement>('#sVoiceGate').checked,
       echoCancellation: $<HTMLInputElement>('#sEcho').checked,
       autoGainControl: $<HTMLInputElement>('#sAgc').checked,
@@ -483,6 +497,7 @@ export class SettingsDialog {
     cfg.playback.streamBufferMs = num('#sJitter');
     cfg.playback.voiceBufferMs = num('#sVoiceBuffer');
     cfg.app.autoUpdate = $<HTMLInputElement>('#sAutoUpdate').checked;
+    cfg.app.drawing = $<HTMLInputElement>('#sDrawing').checked;
     cfg.app.debugFrames = $<HTMLInputElement>('#sDebugFrames').checked;
     cfg.app.overlay = { enabled: $<HTMLInputElement>('#sOverlay').checked, corner: $<HTMLInputElement>('#sOverlayCorner').value as Config['app']['overlay']['corner'] };
     return cfg;

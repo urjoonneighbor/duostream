@@ -18,6 +18,7 @@ import type { AvatarMime, CustomReaction, ReactionCreate, ReactionPickedFile, Re
 // Те же числа — REACTION_MEDIA_MAX, REACTION_SOUND_MAX и REACTION_NAME_MAX в src/renderer/js/reactions.ts
 const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
 const MAX_SOUND_BYTES = 2 * 1024 * 1024;
+const MAX_PICTURE_BYTES = 64 * 1024; // значок звука звуковой панели
 const MAX_NAME_CHARS = 32;
 const MAX_REACTIONS = 50;
 const MAX_THUMB_CHARS = 256_000; // маленькая картинка для списка; индекс не должен разрастаться
@@ -70,7 +71,7 @@ function parseItem(raw: unknown): CustomReaction | null {
     sound = { kind: 'file', hash: s.hash, mime: s.mime as ReactionSoundMime, size: s.size };
   }
   const thumb = typeof r.thumb === 'string' && r.thumb.length <= MAX_THUMB_CHARS && THUMB_PATTERN.test(r.thumb) ? r.thumb : null;
-  return { id: r.id, name, mime: r.mime as AvatarMime, size: r.size, sound, thumb };
+  return { id: r.id, name, mime: r.mime as AvatarMime, size: r.size, sound, thumb, ...(r.soundOnly === true && sound ? { soundOnly: true } : {}) };
 }
 
 interface Pending {
@@ -235,7 +236,11 @@ export class ReactionStore {
   }
 
   /** Ожидающие файлы становятся реакцией */
-  async create(input: unknown): Promise<Result<{ reaction: CustomReaction }>> {
+  create(input: unknown): Promise<Result<{ reaction: CustomReaction }>> {
+    return this.save(input, false);
+  }
+
+  private async save(input: unknown, soundOnly: boolean): Promise<Result<{ reaction: CustomReaction }>> {
     const { name: rawName, soundMode, thumb: rawThumb } = (input ?? {}) as Partial<ReactionCreate>;
     const media = this.pendingMedia;
     if (!media) return { ok: false, error: 'Выбранный файл уже забыт, выберите его заново' };
@@ -251,11 +256,11 @@ export class ReactionStore {
     try {
       return await this.exclusive(async (): Promise<Result<{ reaction: CustomReaction }>> => {
         const items = await this.load();
-        if (items.length >= MAX_REACTIONS) return { ok: false, error: `Не больше ${MAX_REACTIONS} своих реакций: удалите лишние` };
-        if (items.some((item) => item.id === media.hash)) return { ok: false, error: 'Реакция с этим файлом уже есть' };
+        if (items.length >= MAX_REACTIONS) return { ok: false, error: `Не больше ${MAX_REACTIONS} своих реакций и звуков вместе: удалите лишние` };
+        if (items.some((item) => item.id === media.hash)) return { ok: false, error: soundOnly ? 'Такой звук уже есть' : 'Реакция с этим файлом уже есть' };
         await writeFileAtomic(this.dirOf(), fileName(media.hash), media.data);
         if (soundFile) await writeFileAtomic(this.dirOf(), fileName(soundFile.hash), soundFile.data);
-        const reaction: CustomReaction = { id: media.hash, name, mime: media.mime as AvatarMime, size: media.data.length, sound, thumb };
+        const reaction: CustomReaction = { id: media.hash, name, mime: media.mime as AvatarMime, size: media.data.length, sound, thumb, ...(soundOnly ? { soundOnly } : {}) };
         const next = [...items, reaction];
         await this.writeIndex(next);
         this.items = next;
@@ -266,6 +271,16 @@ export class ReactionStore {
     } catch (err) {
       return { ok: false, error: errorText(err) };
     }
+  }
+
+  /** Звук для звуковой панели: выбранный pickSound файл и значок, нарисованный интерфейсом */
+  async createSound(input: unknown): Promise<Result<{ reaction: CustomReaction }>> {
+    const { name, picture } = (input ?? {}) as { name?: unknown; picture?: unknown };
+    if (!(picture instanceof Uint8Array) || picture.length > MAX_PICTURE_BYTES) return { ok: false, error: 'Неверный значок звука' };
+    const data = Buffer.from(picture);
+    if (sniffMime(data) !== 'image/png') return { ok: false, error: 'Неверный значок звука' };
+    this.pendingMedia = { data, hash: hashOf(data), mime: 'image/png' };
+    return this.save({ name, soundMode: 'file', thumb: null }, true);
   }
 
   /** Сначала индекс, потом файлы: при сбое останутся лишние файлы, а не запись без файла */
