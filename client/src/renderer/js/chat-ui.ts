@@ -1,7 +1,8 @@
 // Панель чата: сообщения, файлы с прогрессом, отправка (кнопка, Enter, перетаскивание файлов в окно).
 import { $, iconSvg, toast } from './ui.ts';
+import { FilePreview } from './file-preview.ts';
 import { setTrayUnread } from './tray-badge.ts';
-import { URL_PATTERN, SPOILER_PATTERN, hideSpoilers, type Chat, type ChatItem, type MessageItem, type Transfer, type TransferStatus } from './chat.ts';
+import { URL_PATTERN, SPOILER_PATTERN, hideSpoilers, previewType, type Chat, type ChatItem, type MessageItem, type Transfer, type TransferStatus } from './chat.ts';
 import { avatarThumbSrc, renderAvatarThumb, updateAvatarThumbCrop, type AvatarMedia } from './avatar.ts';
 import type { AvatarWho } from './avatar-sync.ts';
 import { ReactionPicker, bindHoverPreview, reactionAnimClass, reactionGlyph, stopHoverPreview } from './reaction-ui.ts';
@@ -77,6 +78,15 @@ export class ChatPanel {
   private readonly revealed = new Set<string>();
   /** Следующее отправленное — под спойлер (кнопка в поле ввода) */
   private spoilerNext = false;
+  /** Прикреплённое к полю ввода: уходит вместе с сообщением; url — картинка для плитки */
+  private attached: { file: File; url: string | null }[] = [];
+  private readonly filePreview = new FilePreview({
+    size: formatBytes,
+    onRemove: (file) => {
+      const entry = this.attached.find((a) => a.file === file);
+      if (entry) this.detach(entry);
+    },
+  });
   /** Картинка под курсором — её копирует Ctrl+C */
   private hoverImage: HTMLImageElement | null = null;
   private readonly nodes = new Map<number, HTMLElement>(); // id → элемент списка
@@ -174,8 +184,16 @@ export class ChatPanel {
     $('#chatAttach').addEventListener('click', () => $('#chatFile').click());
     $('#chatFile').addEventListener('change', (e) => {
       const input = e.target as HTMLInputElement;
-      this.sendFiles(input.files);
+      this.attach(input.files);
       input.value = '';
+    });
+    $('#chatAttached').addEventListener('click', (e) => {
+      const target = e.target as Element;
+      const tile = target.closest<HTMLElement>('.attached');
+      if (!tile) return;
+      const index = Number(tile.dataset.index);
+      if (target.closest('.attached-remove')) this.detach(this.attached[index]);
+      else this.filePreview.open(this.attached.map((a) => a.file), index);
     });
     $('#chatSpoiler').addEventListener('click', () => {
       this.setSpoilerNext(!this.spoilerNext);
@@ -230,19 +248,22 @@ export class ChatPanel {
   /** Длинный текст (лог, код) уходит файлом .txt — в ленте он нечитаем, а сообщение ограничено 20 000 символов */
   private sendInput(): void {
     const input = $<HTMLTextAreaElement>('#chatInput');
-    let text = input.value.trim();
-    if (!text) return;
-    if (this.spoilerNext && text.length <= LONG_TEXT_CHARS) text = `||${text}||`;
-    if (text.length > LONG_TEXT_CHARS) {
-      if (!this.canSend()) {
-        toast('Длинный текст уйдёт файлом — его можно отправить, когда собеседник подключён', 'warn');
-        return;
-      }
-      this.sendFiles([new File([text], `Сообщение ${fileStamp()}.txt`, { type: 'text/plain' })]);
-    } else {
-      this.chat.sendText(text);
-      this.setSpoilerNext(false);
+    const text = input.value.trim();
+    const long = text.length > LONG_TEXT_CHARS;
+    const files = this.attached.map((a) => a.file);
+    if (!text && !files.length) return;
+    if ((files.length || long) && !this.canSend()) {
+      // Набранное и прикреплённое остаются в поле ввода
+      toast(files.length ? 'Файлы можно отправить, когда собеседник подключён' : 'Длинный текст уйдёт файлом — его можно отправить, когда собеседник подключён', 'warn');
+      return;
     }
+    if (long) files.push(new File([text], `Сообщение ${fileStamp()}.txt`, { type: 'text/plain' }));
+    if (files.length) this.chat.sendFiles(files, { spoiler: this.spoilerNext });
+    if (text && !long) this.chat.sendText(this.spoilerNext ? `||${text}||` : text); // подпись — под картинками
+    for (const { url } of this.attached) if (url) URL.revokeObjectURL(url);
+    this.attached = [];
+    this.renderAttached();
+    this.setSpoilerNext(false);
     input.value = '';
   }
 
@@ -262,26 +283,74 @@ export class ChatPanel {
       if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.code !== 'KeyC') return;
       if (window.getSelection()?.toString()) return;
       const viewer = $<HTMLDialogElement>('#imageView');
-      const img = viewer.open ? $<HTMLImageElement>('#imageViewImg') : this.hoverImage;
+      const img = viewer.open ? $<HTMLImageElement>('#imageViewImg') : (this.filePreview.image ?? this.hoverImage);
       if (!img?.isConnected) return;
       e.preventDefault();
       void copyImage(img);
     });
   }
 
-  private sendFiles(files: Iterable<File> | null | undefined): void {
+  /** Прикрепить к полю ввода; отправит кнопка или Enter */
+  private attach(files: Iterable<File> | null | undefined): void {
     const list = [...(files ?? [])];
     if (!list.length) return;
     if (!this.canSend()) {
       toast('Файлы можно отправить, когда собеседник подключён', 'warn');
       return;
     }
-    this.chat.sendFiles(list, { spoiler: this.spoilerNext });
-    this.setSpoilerNext(false);
-    this.toggle(true);
+    this.attached.push(...list.map((file) => ({ file, url: previewType(file.name, file.size) ? URL.createObjectURL(file) : null })));
+    this.renderAttached();
+    if (!this.open) this.toggle(true);
+    $('#chatAttached').scrollTop = $('#chatAttached').scrollHeight;
+    $('#chatInput').focus();
   }
 
-  /** Файлы, перетащенные в окно, — сразу собеседнику */
+  private detach(entry: { file: File; url: string | null }): void {
+    if (entry.url) URL.revokeObjectURL(entry.url);
+    this.attached = this.attached.filter((a) => a !== entry);
+    this.renderAttached();
+    if (!$<HTMLDialogElement>('#filePreview').open) $('#chatInput').focus();
+  }
+
+  /** Плитки над полем ввода: картинки — миниатюрами, остальные файлы — именем и размером */
+  private renderAttached(): void {
+    const root = $('#chatAttached');
+    root.hidden = !this.attached.length;
+    root.replaceChildren(
+      ...this.attached.map(({ file, url }, i) => {
+        const tile = document.createElement('div');
+        tile.className = `attached${url ? ' image' : ''}`;
+        tile.dataset.index = String(i);
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'attached-open';
+        open.title = `${file.name} · ${formatBytes(file.size)} — посмотреть`;
+        if (url) {
+          const img = document.createElement('img');
+          img.src = url;
+          img.alt = file.name;
+          open.append(img);
+        } else {
+          const name = document.createElement('span');
+          name.className = 'attached-name';
+          name.textContent = file.name;
+          const size = document.createElement('span');
+          size.className = 'hint';
+          size.textContent = formatBytes(file.size);
+          open.append(name, size);
+        }
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'attached-remove';
+        remove.title = 'Убрать';
+        remove.innerHTML = iconSvg('close');
+        tile.append(open, remove);
+        return tile;
+      }),
+    );
+  }
+
+  /** Файлы, перетащенные в окно, прикрепляются к сообщению */
   private bindDrop(): void {
     const stage = $('#stage');
     let depth = 0;
@@ -305,13 +374,13 @@ export class ChatPanel {
       e.preventDefault();
       depth = 0;
       stage.classList.remove('drop-target');
-      this.sendFiles(e.dataTransfer?.files);
+      this.attach(e.dataTransfer?.files);
     });
   }
 
   /**
-   * Ctrl+V с картинкой или файлами в буфере (скриншот Win+Shift+S, «Копировать» в Проводнике) —
-   * собеседнику. Картинка из буфера называется «image.png», переименовываем в «Скриншот <дата время>».
+   * Ctrl+V с картинкой или файлами в буфере (скриншот Win+Shift+S, «Копировать» в Проводнике)
+   * прикрепляет их к сообщению. Картинка из буфера называется «image.png», переименовываем в «Скриншот <дата время>».
    * Обычный текст вставляется как обычно; в полях настроек вставка не перехватывается.
    */
   private bindPaste(): void {
@@ -321,7 +390,7 @@ export class ChatPanel {
       if ((e.target as Element | null)?.closest?.('dialog')) return;
       e.preventDefault();
       const stamp = fileStamp();
-      this.sendFiles(
+      this.attach(
         files.map((f, i) =>
           f.type.startsWith('image/') && /^image\.\w+$/i.test(f.name)
             ? new File([f], `Скриншот ${stamp}${files.length > 1 ? ` (${i + 1})` : ''}.${f.type.split('/')[1].replace('jpeg', 'jpg')}`, { type: f.type })
@@ -352,6 +421,7 @@ export class ChatPanel {
     else if (act === 'save') void this.chat.save(id);
     else if (act === 'react') this.togglePicker(button, id, byKeyboard);
     else if (act === 'toggle-reaction') this.toggleReaction(id, button.dataset.key ?? '');
+    else if (act === 'copy') void this.copyItem(id);
     else if (act === 'delete') this.confirmDelete(id);
     else if (act === 'select') this.onSelectClick(id);
   }
@@ -597,7 +667,7 @@ export class ChatPanel {
     const meta = document.createElement('div');
     meta.className = 'meta';
     meta.textContent = `${item.mine ? 'Вы' : (this.sealedAuthors.get(item.id) ?? this.peerName())} · ${time(item.ts)}${item.pending ? ' · ждёт связи' : ''}`;
-    const kids: (HTMLElement | Node)[] = [meta, ...(item.kind === 'msg' ? this.messageBody(item) : this.fileBody(item)), ...this.reactionRow(item), this.reactionAddButton(item), this.deleteButton(item)];
+    const kids: (HTMLElement | Node)[] = [meta, ...(item.kind === 'msg' ? this.messageBody(item) : this.fileBody(item)), ...this.reactionRow(item), this.messageTools(item)];
     if (this.selecting) kids.unshift(this.selectCheck(item));
     node.replaceChildren(...kids);
     if (focusAct) {
@@ -607,7 +677,14 @@ export class ChatPanel {
     if (atBottom || (item.mine && !reactionOnly)) this.scrollDown();
   }
 
-  /** Кнопка, которая появляется при наведении на сообщение */
+  /** Панелька действий над сообщением: появляется при наведении, содержимое не закрывает */
+  private messageTools(item: ChatItem): HTMLElement {
+    const tools = document.createElement('div');
+    tools.className = 'msg-tools';
+    tools.append(this.reactionAddButton(item), ...this.copyButton(item), this.deleteButton(item));
+    return tools;
+  }
+
   private reactionAddButton(item: ChatItem): HTMLElement {
     const button = document.createElement('button');
     button.type = 'button';
@@ -616,6 +693,35 @@ export class ChatPanel {
     button.innerHTML = iconSvg('smile');
     Object.assign(button.dataset, { act: 'react', id: String(item.id) });
     return button;
+  }
+
+  /** Копирование текста или картинки; у остальных файлов копировать нечего — для них «Показать в папке» */
+  private copyButton(item: ChatItem): HTMLElement[] {
+    if (item.kind === 'file' && !item.preview) return [];
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'msg-copy';
+    button.title = item.kind === 'msg' ? 'Копировать текст' : 'Копировать картинку';
+    button.innerHTML = iconSvg('copy');
+    Object.assign(button.dataset, { act: 'copy', id: String(item.id) });
+    return [button];
+  }
+
+  private async copyItem(id: number): Promise<void> {
+    const item = this.chat.items.find((i) => i.id === id);
+    if (!item) return;
+    if (item.kind === 'file') {
+      const img = this.nodes.get(id)?.querySelector<HTMLImageElement>('img.chat-thumb');
+      if (img) await copyImage(img);
+      return;
+    }
+    try {
+      // Как на экране: без черт, которыми размечен спойлер
+      await navigator.clipboard.writeText(item.text.replace(SPOILER_PATTERN, '$1'));
+      toast('Сообщение скопировано', 'ok', 2000);
+    } catch (err) {
+      toast(`Не удалось скопировать сообщение: ${(err as Error).message}`, 'error');
+    }
   }
 
   /** Удаление — своё у себя и у собеседника, чужое только у себя; кнопка появляется при наведении */
