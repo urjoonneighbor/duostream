@@ -104,9 +104,10 @@
           <button type="button" id="chatSelectCancel" class="ghost">Отмена</button>
         </div>
         <div class="chat-list" id="chatList"></div>
+        <div class="chat-attached" id="chatAttached" hidden></div>
         <form class="chat-form" id="chatForm">
           <button type="button" class="icon-btn" id="chatSpoiler" title="Спойлер: следующее сообщение или картинка будут скрыты, пока их не откроют щелчком. Часть текста — ||вот так||" aria-pressed="false" data-icon="eyeOff"></button>
-          <button type="button" class="icon-btn" id="chatAttach" title="Отправить файлы любого размера (можно перетащить в окно или вставить скриншот Ctrl+V)" data-icon="clip"></button>
+          <button type="button" class="icon-btn" id="chatAttach" title="Прикрепить файлы любого размера (можно перетащить в окно или вставить скриншот Ctrl+V)" data-icon="clip"></button>
           <textarea id="chatInput" rows="1" placeholder="Сообщение…"></textarea>
           <button type="submit" class="icon-btn primary" id="chatSend" title="Отправить" data-icon="send"></button>
           <input type="file" id="chatFile" multiple hidden />
@@ -235,6 +236,21 @@
     <dialog id="imageView" class="image-view">
       <img id="imageViewImg" alt="" />
       <div class="image-view-name" id="imageViewName"></div>
+    </dialog>
+
+    <!-- Прикреплённый к сообщению файл до отправки -->
+    <dialog id="filePreview" class="file-preview" aria-labelledby="filePreviewName">
+      <div class="file-preview-head">
+        <b id="filePreviewName"></b>
+        <span class="hint" id="filePreviewInfo"></span>
+        <button type="button" class="ghost" id="filePreviewRemove">Убрать</button>
+        <button type="button" class="icon-btn ghost" id="filePreviewClose" title="Закрыть" autofocus data-icon="close"></button>
+      </div>
+      <div class="file-preview-main">
+        <div class="file-preview-body" id="filePreviewBody"></div>
+        <button type="button" class="file-preview-step prev" id="filePreviewPrev" title="Предыдущий (←)">‹</button>
+        <button type="button" class="file-preview-step next" id="filePreviewNext" title="Следующий (→)">›</button>
+      </div>
     </dialog>
 
     <audio id="voiceAudio" autoplay></audio>

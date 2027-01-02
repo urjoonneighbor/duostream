@@ -148,7 +148,7 @@ function sanitizePreview(raw: unknown): LinkPreview | null {
 const randomId = () => crypto.getRandomValues(new Uint32Array(1))[0];
 
 /** MIME картинки, которую показываем миниатюрой, по имени и размеру; иначе null */
-function previewType(name: string, size: number): string | null {
+export function previewType(name: string, size: number): string | null {
   const ext = /\.(\w+)$/.exec(String(name))?.[1]?.toLowerCase() ?? '';
   return size > 0 && size <= PREVIEW_MAX ? (IMAGE_TYPES[ext] ?? null) : null;
 }
